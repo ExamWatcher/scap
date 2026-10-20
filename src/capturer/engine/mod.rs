@@ -96,7 +96,7 @@ impl Engine {
     pub fn start(&mut self) -> Result<(), CapturerBuildError> {
         #[cfg(target_os = "macos")]
         {
-            use futures::executor::block_on;
+            use futures_executor::block_on;
 
             block_on(self.mac.2.start())
                 .map_err(|error| CapturerBuildError::Engine(format!("{error:?}")))
@@ -118,7 +118,7 @@ impl Engine {
     pub fn stop(&mut self) {
         #[cfg(target_os = "macos")]
         {
-            use futures::executor::block_on;
+            use futures_executor::block_on;
 
             block_on(self.mac.2.stop()).expect("Failed to stop capture");
         }

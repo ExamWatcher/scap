@@ -2,7 +2,7 @@ use std::{
     mem::size_of,
     sync::{
         atomic::{AtomicBool, AtomicU8},
-        mpsc::{self, sync_channel, SyncSender},
+        mpsc::{self, SyncSender, sync_channel},
     },
     thread::JoinHandle,
     time::{Duration, SystemTime},
@@ -16,13 +16,13 @@ use pw::{
     spa::{
         self,
         param::{
+            ParamType,
             format::{FormatProperties, MediaSubtype, MediaType},
             video::VideoFormat,
-            ParamType,
         },
         pod::{Pod, Property},
         sys::{
-            spa_buffer, spa_meta_header, SPA_META_Header, SPA_PARAM_META_size, SPA_PARAM_META_type,
+            SPA_META_Header, SPA_PARAM_META_size, SPA_PARAM_META_type, spa_buffer, spa_meta_header,
         },
         utils::{Direction, SpaTypes},
     },
@@ -350,7 +350,9 @@ impl LinuxCapturer {
             .show_cursor(options.show_cursor)?
             .create_stream()
             .map_err(|error| {
-                LinCapError::new(format!("screen-cast session failed (denied or cancelled?): {error}"))
+                LinCapError::new(format!(
+                    "screen-cast session failed (denied or cancelled?): {error}"
+                ))
             })?
             .pw_node_id();
 
@@ -365,9 +367,9 @@ impl LinuxCapturer {
             res
         });
 
-        let ready = ready_recv.recv().map_err(|_| {
-            LinCapError::new("capturer thread died during setup".to_owned())
-        })?;
+        let ready = ready_recv
+            .recv()
+            .map_err(|_| LinCapError::new("capturer thread died during setup".to_owned()))?;
         if !ready {
             return Err(LinCapError::new(
                 "pipewire thread reported setup failure".to_owned(),
@@ -396,9 +398,6 @@ impl LinuxCapturer {
     }
 }
 
-pub fn create_capturer(
-    options: &Options,
-    tx: FrameSender,
-) -> Result<LinuxCapturer, LinCapError> {
+pub fn create_capturer(options: &Options, tx: FrameSender) -> Result<LinuxCapturer, LinCapError> {
     LinuxCapturer::new(options, tx)
 }

@@ -7,7 +7,7 @@ use cidre::{
     arc, cg, cm, cv, define_obj_type, dispatch, ns, objc,
     sc::{self, StreamDelegate, StreamOutput, StreamOutputImpl},
 };
-use futures::executor::block_on;
+use futures_executor::block_on;
 
 use crate::frame::{AudioFormat, AudioFrame, Frame, FrameType, VideoFrame};
 use crate::targets::Target;

@@ -6,7 +6,7 @@ use cocoa::{
     base::{id, nil},
     foundation::NSString,
 };
-use futures::executor::block_on;
+use futures_executor::block_on;
 use objc::{msg_send, sel, sel_impl};
 
 use crate::engine::mac::ext::DirectDisplayIdExt;

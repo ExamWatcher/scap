@@ -82,7 +82,10 @@ pub fn get_target_dimensions(target: &Target) -> (u64, u64) {
             let win = Window::from_raw_hwnd(window.raw_handle as *mut _);
             // `windows-capture` Window exposes width/height via the inner
             // monitor geometry; fall back to 0 when unreadable.
-            (win.width().unwrap_or(0) as u64, win.height().unwrap_or(0) as u64)
+            (
+                win.width().unwrap_or(0) as u64,
+                win.height().unwrap_or(0) as u64,
+            )
         }
         Target::Display(display) => {
             let monitor = Monitor::from_raw_hmonitor(display.raw_handle as *mut _);
