@@ -158,7 +158,12 @@ fn session_token() -> String {
 
 /// Budget for `CreateSession`, which answers without any user interaction: a
 /// timeout only catches a wedged portal daemon.
-const SESSION_TIMEOUT: Duration = Duration::from_secs(10);
+// Generous on purpose: this is the first call of the session, and D-Bus may
+// have to *activate* xdg-desktop-portal (plus its backend) before it can answer.
+// A live run on a warm bus answered in ~1 ms, but a cold activation blew through
+// the previous 10 s budget and surfaced as "timed out waiting for the portal
+// response", which reads like a denial. Nothing here waits on the user.
+const SESSION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Budget for `SelectSources`. This call opens the system screen picker and
 /// returns only after the user has chosen a monitor/window and confirmed, so the

@@ -41,6 +41,12 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    // On Linux this answers "why is the list empty?": an empty list on Wayland
+    // usually means the compositor exposes no toplevel protocol, not that there
+    // are no windows. Capture still works there through the portal picker.
+    #[cfg(target_os = "linux")]
+    println!("enumeration: {:?}", scap::enumeration());
+
     let targets = scap::get_all_targets();
     println!("{} target(s):", targets.len());
     for target in &targets {

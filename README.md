@@ -31,7 +31,7 @@ records the backend that can actually capture it (`scap::LinuxBackend`).
 | --- | --- | --- | --- | --- |
 | Display capture | ✅ | ✅ | ✅ native (`x11rb`, no portal) | ✅ via the XDG desktop portal |
 | Window capture | ✅ | ✅ | ✅ native, by window id | ✅ via the portal picker |
-| `get_all_targets()` | ✅ displays and windows | ✅ displays and windows | ✅ windows and monitors | ❌ always empty (privacy by design) |
+| `get_all_targets()` | ✅ displays and windows | ✅ displays and windows | ✅ windows and monitors | ⚠️ windows only if the compositor exposes a toplevel protocol (see [Wayland enumeration](#wayland-enumeration-and-its-fallback)) |
 | `crop_area` | ✅ | ✅ | ✅ | ❌ not honoured |
 | `output_resolution` | ✅ | ✅ | ❌ no server-side scaler | ❌ not honoured |
 | `show_cursor` | ✅ | ✅ | ❌ a window grab cannot include the cursor | ✅ |
@@ -47,18 +47,64 @@ Linux specifics:
    root window; a `Target::Window` grabs that window through XComposite, so it
    keeps working when the window is partly offscreen or behind another one.
    `target: None` grabs the whole virtual desktop (narrow it with `crop_area`).
-2. **Wayland**: a Wayland client cannot enumerate other toplevels, read their
-   titles, or see their pixels without the compositor's consent — that is the
-   security model, not a missing feature. Consequently `get_all_targets()`
-   returns an empty `Vec` and window capture means asking the portal for a
-   window: `Options::target = Some(Target::Window(Window::portal_window()))`.
-   The portal shows its own picker on `Capturer::build` and a cancelled or
-   denied picker comes back as an `Err`, never a panic.
+2. **Wayland**: a Wayland client cannot read another toplevel's pixels without
+   the compositor's consent — that is the security model, not a missing feature.
+   Window capture therefore means asking the portal for a window:
+   `Options::target = Some(Target::Window(Window::portal_window()))`. The portal
+   shows its own picker on `Capturer::build`, and a cancelled or denied picker
+   comes back as an `Err`, never a panic. Listing windows is possible only where
+   the compositor exposes a toplevel protocol — see below.
 3. Only one *portal* capturer can run per process — the session object is global.
    X11 capturers are independent and can run side by side.
 4. X11 frames are delivered as BGRA regardless of `output_type`; the portal path
    negotiates BGRA with the compositor and converts when it hands over something
    else.
+
+### Wayland enumeration and its fallback
+
+Wayland has no portable way to list other applications' windows. A client sees
+toplevels only if the compositor advertises a protocol for it, so scap probes for
+the two that exist, standard first:
+
+1. `ext-foreign-toplevel-list-v1` (standardised) → `LinuxEnumeration::ForeignToplevelList`
+2. `zwlr-foreign-toplevel-management-v1` (wlroots: sway, Hyprland, niri, labwc) → `LinuxEnumeration::WlrForeignToplevel`
+
+If neither is present — which is the case for **KWin at the time of writing** —
+enumeration is impossible and `get_all_targets()` returns an empty `Vec`. Query
+the capability rather than inferring it from the empty list:
+
+```rust
+match scap::enumeration() {
+    // Windows are listed; each target says how it will be captured.
+    scap::LinuxEnumeration::ForeignToplevelList
+    | scap::LinuxEnumeration::WlrForeignToplevel => {
+        for target in scap::get_all_targets() { /* show a picker of our own */ }
+    }
+    // X11 only: windows and monitors, capturable by id.
+    scap::LinuxEnumeration::X11Only => { /* ... */ }
+    // No enumeration: let the portal choose. Capture still works.
+    scap::LinuxEnumeration::PortalOnly => {
+        // Options { target: Some(Target::Window(Window::portal_window())) , .. }
+    }
+}
+```
+
+**Enumeration and capture are independent.** Losing enumeration never loses the
+ability to capture a window: the portal's own picker enumerates privileged, on
+the compositor's behalf, and hands back a stream of whatever the user picks. What
+you lose is *targeting* — you can no longer name the window, so you cannot verify
+that what was captured is what was requested. Treat a picker result as
+unverified, not as confirmation.
+
+Wayland entries from `get_all_targets()` carry `backend: LinuxBackend::Portal`
+and `raw_handle: 0`: `title`/`app_id` are metadata for your own UI, and capture
+goes through the picker. Their `id` is a hash of the toplevel identifier, stable
+only within a session and never usable to request a capture.
+
+Wayland enumeration needs the three wayland crates and a `libwayland` build
+dependency; it is behind the `wayland-enum` feature (on by default). Disable it
+with `--no-default-features` on systems without Wayland headers — capture is
+unaffected.
 
 Capturing a specific window on Linux:
 

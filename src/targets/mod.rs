@@ -53,6 +53,33 @@ pub enum LinuxBackend {
     X11,
 }
 
+/// Which enumeration mechanism this Linux session offers.
+///
+/// Wayland exposes no portable way to list other applications' windows: a client
+/// only sees toplevels if the compositor advertises a protocol that exposes them,
+/// and many do not (KWin, at the time of writing, advertises neither of the two
+/// supported ones). This type makes that distinction visible instead of letting
+/// an empty [`get_all_targets`] be misread as "the user has no windows".
+///
+/// Enumeration and capture are independent: capture always works through the
+/// portal picker, whatever this reports.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinuxEnumeration {
+    /// `ext-foreign-toplevel-list-v1` (standardised). Window metadata is
+    /// available; capture still goes through the portal picker.
+    ForeignToplevelList,
+    /// `zwlr-foreign-toplevel-management-v1` (wlroots: sway, Hyprland, niri,
+    /// labwc, ...). Same capture caveat as [`LinuxEnumeration::ForeignToplevelList`].
+    WlrForeignToplevel,
+    /// X11 only: windows and monitors, each capturable natively by id.
+    X11Only,
+    /// Nothing is enumerable. Capture is still possible, but only by letting the
+    /// portal picker choose: set `Options::target` to `None`, or to a
+    /// [`Window::portal_window`], and the user decides what is captured.
+    PortalOnly,
+}
+
 #[derive(Debug, Clone)]
 pub struct Window {
     pub id: u32,
@@ -164,11 +191,6 @@ pub enum Target {
     Display(Display),
 }
 
-/// Returns a list of targets that can be captured.
-///
-/// Empty is a valid answer on every platform (no permission yet, headless
-/// session, Linux where privacy-by-design forbids silent enumeration), so
-/// callers must treat "no targets" as a state, not an error.
 /// Backend to use when the caller named no target (Linux only; the other
 /// platforms have exactly one capture stack).
 #[cfg(target_os = "linux")]
@@ -176,6 +198,25 @@ pub(crate) fn default_backend() -> LinuxBackend {
     linux::default_backend()
 }
 
+/// Reports which enumeration mechanism is available on this Linux session.
+///
+/// Check this before concluding that [`get_all_targets`] returning an empty list
+/// means "there are no windows": [`LinuxEnumeration::PortalOnly`] means the
+/// compositor exposes no toplevel protocol, so the portal picker is the only way
+/// to choose a source. Capture itself is unaffected.
+#[cfg(target_os = "linux")]
+pub fn enumeration() -> LinuxEnumeration {
+    linux::enumeration()
+}
+
+/// Returns a list of targets that can be captured.
+///
+/// Empty is a valid answer on every platform (no permission yet, headless
+/// session, or a Wayland session whose compositor exposes no toplevel protocol
+/// — see [`enumeration`]), so callers must treat "no targets" as a state, not an
+/// error. On Linux the list can mix X11 targets (capturable by id) with Wayland
+/// toplevels (metadata only; capture goes through the portal picker), so read
+/// each target's `backend` instead of assuming one stack.
 pub fn get_all_targets() -> Vec<Target> {
     #[cfg(target_os = "macos")]
     return mac::get_all_targets();

@@ -54,7 +54,8 @@ jobs:
             libpipewire-0.3-dev \
             libspa-0.2-dev \
             libdbus-1-dev \
-            libclang-dev
+            libclang-dev \
+            libwayland-dev
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@v2
       - name: Run clippy
@@ -78,7 +79,8 @@ jobs:
             libpipewire-0.3-dev \
             libspa-0.2-dev \
             libdbus-1-dev \
-            libclang-dev
+            libclang-dev \
+            libwayland-dev
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@v2
         with:
@@ -131,7 +133,8 @@ jobs:
             libpipewire-0.3-dev \
             libspa-0.2-dev \
             libdbus-1-dev \
-            libclang-dev
+            libclang-dev \
+            libwayland-dev
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@v2
       - name: Install cargo-nextest
@@ -161,7 +164,8 @@ jobs:
             libpipewire-0.3-dev \
             libspa-0.2-dev \
             libdbus-1-dev \
-            libclang-dev
+            libclang-dev \
+            libwayland-dev
       - name: Check the crate on the declared MSRV
         run: cargo check --lib
 

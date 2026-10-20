@@ -20,8 +20,9 @@
 //! and "capture a window on Wayland" means asking the portal for a window
 //! (`Options::target` set to any `Target::Window`, whose `backend` is `Portal`).
 
-use super::{Display, LinuxBackend, Target};
+use super::{Display, LinuxBackend, LinuxEnumeration, Target};
 
+mod wayland;
 mod x11;
 
 /// Whether this process runs under a Wayland compositor.
@@ -47,22 +48,42 @@ pub(crate) fn default_backend() -> LinuxBackend {
     }
 }
 
+/// Which enumeration mechanism this session offers.
+///
+/// A Wayland toplevel protocol wins over X11 because it is the only way to see
+/// Wayland-native windows; X11 clients remain listable either way (see
+/// [`get_all_targets`]).
+pub fn enumeration() -> LinuxEnumeration {
+    match wayland::protocol() {
+        Some(wayland::Protocol::ForeignToplevelList) => LinuxEnumeration::ForeignToplevelList,
+        Some(wayland::Protocol::WlrToplevel) => LinuxEnumeration::WlrForeignToplevel,
+        None if is_x11_session() => LinuxEnumeration::X11Only,
+        None => LinuxEnumeration::PortalOnly,
+    }
+}
+
 /// Lists capturable windows and monitors.
 ///
-/// Empty is a valid, expected answer (Wayland session, no X11 window manager,
-/// or an X server that refuses the connection). Callers must treat "no targets"
-/// as a state, not an error.
+/// Empty is a valid, expected answer: no X11 server, no Wayland toplevel
+/// protocol, an X server that refuses the connection, or a compositor that
+/// simply hides its windows. Callers must treat "no targets" as a state, not an
+/// error, and can ask [`enumeration`] which case they are in.
+///
+/// On a Wayland session with XWayland the result mixes both kinds, so read each
+/// target's `backend`: X11 entries are capturable by id, Wayland entries are
+/// metadata only and are captured by the portal picker.
 pub fn get_all_targets() -> Vec<Target> {
-    if is_wayland_session() && !is_x11_session() {
-        // Nothing to enumerate, and no point burning a socket round-trip.
-        return Vec::new();
+    let mut targets = Vec::new();
+
+    if is_x11_session() {
+        targets.extend(x11::get_all_targets());
     }
-    let mut targets = x11::get_all_targets();
-    // In an XWayland session the X11 list only covers X11 clients, but it is
-    // still strictly more useful than nothing.
-    if targets.is_empty() {
-        targets.shrink_to_fit();
+    if is_wayland_session() {
+        // Wayland-native windows. Empty unless the compositor advertises a
+        // toplevel protocol, so this is best-effort by definition.
+        targets.extend(wayland::get_all_targets());
     }
+
     targets
 }
 
