@@ -1,14 +1,102 @@
-use super::Target;
+//! Linux target discovery.
+//!
+//! Linux has two unrelated capture stacks and which one applies depends on the
+//! session, so every enumerated target records the backend that can actually
+//! capture it (see [`super::LinuxBackend`]) instead of leaving the engine to
+//! sniff environment variables later.
+//!
+//! - **X11** ([`LinuxBackend::X11`]): `x11rb` talks to the X server directly, so
+//!   windows and monitors can be enumerated without asking anybody, and one
+//!   specific window can be captured. This covers Xorg sessions, and XWayland
+//!   windows from X11 clients.
+//! - **Wayland** ([`LinuxBackend::Portal`]): a Wayland client cannot enumerate
+//!   other toplevels, learn their titles, or read their pixels without the
+//!   compositor's consent. That is the security model, not a missing feature, so
+//!   the portal is the only supported path: it shows its own picker on
+//!   [`crate::capturer::Capturer::build`] and hands back an opaque PipeWire
+//!   stream of the window the user chose.
+//!
+//! Consequently `get_all_targets()` is legitimately empty on a Wayland session,
+//! and "capture a window on Wayland" means asking the portal for a window
+//! (`Options::target` set to any `Target::Window`, whose `backend` is `Portal`).
 
-/// Always empty: Wayland offers no silent display enumeration (privacy by design),
-/// so there is nothing to list without asking the user first.
+use super::{Display, LinuxBackend, Target};
+
+mod x11;
+
+/// Whether this process runs under a Wayland compositor.
+pub(crate) fn is_wayland_session() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty())
+}
+
+/// Whether a usable X11 display is reachable.
+pub(crate) fn is_x11_session() -> bool {
+    std::env::var_os("DISPLAY").is_some_and(|value| !value.is_empty()) && x11::is_available()
+}
+
+/// Backend to use when the caller named no target.
 ///
-/// The Linux flow is interactive — build one [`crate::capturer::Capturer`] with
-/// `target: None` and the portal shows its screen picker (`SelectSources`,
-/// `multiple: false`); the chosen screen arrives as a single PipeWire stream of
-/// BGRA frames. A cancelled/denied picker is a build `Err`, never a panic, and
-/// callers must not re-prompt in a hot loop (the picker waits on the user).
-/// At most one capturer runs per process (the portal session is process-global).
+/// Wayland wins when both are set: that is an XWayland session, where `DISPLAY`
+/// exists only for legacy clients and the X server sees a partial view of the
+/// desktop. Preferring X11 there would quietly capture the wrong thing.
+pub(crate) fn default_backend() -> LinuxBackend {
+    if is_wayland_session() || !is_x11_session() {
+        LinuxBackend::Portal
+    } else {
+        LinuxBackend::X11
+    }
+}
+
+/// Lists capturable windows and monitors.
+///
+/// Empty is a valid, expected answer (Wayland session, no X11 window manager,
+/// or an X server that refuses the connection). Callers must treat "no targets"
+/// as a state, not an error.
 pub fn get_all_targets() -> Vec<Target> {
-    Vec::new()
+    if is_wayland_session() && !is_x11_session() {
+        // Nothing to enumerate, and no point burning a socket round-trip.
+        return Vec::new();
+    }
+    let mut targets = x11::get_all_targets();
+    // In an XWayland session the X11 list only covers X11 clients, but it is
+    // still strictly more useful than nothing.
+    if targets.is_empty() {
+        targets.shrink_to_fit();
+    }
+    targets
+}
+
+/// The primary display, when the session can be enumerated at all.
+pub fn get_main_display() -> Option<Display> {
+    if is_wayland_session() && !is_x11_session() {
+        return None;
+    }
+    x11::get_main_display()
+}
+
+/// Physical pixel size of `target`.
+///
+/// `(0, 0)` means "not knowable": a portal target (the size is whatever the
+/// composed stream delivers) or a window that vanished. Callers guard on `0` in
+/// the crop math instead of treating it as a real size.
+pub fn get_target_dimensions(target: &Target) -> (u64, u64) {
+    match target {
+        Target::Window(window) if window.backend == LinuxBackend::X11 => {
+            x11::window_dimensions(window.raw_handle).unwrap_or((0, 0))
+        }
+        Target::Display(display) if display.backend == LinuxBackend::X11 => {
+            x11::monitor_dimensions(display.raw_handle).unwrap_or((0, 0))
+        }
+        _ => (0, 0),
+    }
+}
+
+/// Physical-pixels-per-point scale.
+///
+/// The portal hands over an already-scaled stream and X11 reports geometry in
+/// physical pixels, so there is nothing to infer; `1.0` is also the safe
+/// direction because it never upscales the output.
+#[allow(unused_variables)]
+pub fn get_scale_factor(target: &Target) -> f64 {
+    1.0
 }

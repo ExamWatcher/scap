@@ -106,18 +106,31 @@ pub struct Options {
     pub fps: u32,
     pub show_cursor: bool,
     pub show_highlight: bool,
+    /// What to capture. `None` means "the default display".
+    ///
+    /// Linux notes: `Target::Window(..)` picks the backend by the window's
+    /// `backend` field — an X11 window is captured natively and a portal window
+    /// (see [`crate::Window::portal_window`]) puts the portal picker in window
+    /// mode. With `target: None`, an X11 session captures the whole desktop while
+    /// a Wayland session asks the portal for a screen.
     pub target: Option<Target>,
     /// Region of the target to capture, in target coordinates.
     ///
-    /// Ignored by the Linux engine: the portal/PipeWire session is created for a
-    /// whole target and cannot be told to crop, so crop the delivered frames
-    /// yourself there.
+    /// Honoured everywhere except the Linux **portal** path: the PipeWire session
+    /// is created for a whole target and cannot be told to crop, so on Wayland
+    /// (and on any portal-backed capture) crop the delivered frames yourself. The
+    /// Linux **X11** backend applies it by grabbing only that rectangle.
+    ///
+    /// A crop that lands outside the grabbed frame is ignored rather than
+    /// producing an empty frame.
     pub crop_area: Option<Area>,
     pub output_type: FrameType,
     /// Requested output resolution (a downscale cap, never an upscale).
     ///
-    /// Ignored by the Linux engine, which delivers the source buffers exactly as
-    /// the portal negotiates them.
+    /// Ignored by the Linux engine on both paths: the portal delivers the source
+    /// buffers exactly as the compositor negotiates them, and X11 has no
+    /// server-side scaler. Narrow the capture with [`Options::crop_area`] instead,
+    /// or scale the frames downstream.
     pub output_resolution: Resolution,
     /// Targets whose content must be excluded from the capture (e.g. your own
     /// overlay windows).

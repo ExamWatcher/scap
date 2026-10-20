@@ -59,8 +59,10 @@ pub struct Engine {
     #[cfg(target_os = "windows")]
     win: win::WCStream,
 
+    /// Either the portal/PipeWire backend or the native X11 one, resolved at
+    /// build time from the requested target (see `linux::backend_for`).
     #[cfg(target_os = "linux")]
-    linux: linux::LinuxCapturer,
+    linux: linux::LinuxEngine,
 }
 
 impl Engine {

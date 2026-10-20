@@ -24,23 +24,64 @@ A Rust library for high-quality screen capture that leverages native OS APIs for
 
 ## Platform support
 
-| Feature | Windows | macOS | Linux |
-| --- | --- | --- | --- |
-| Display capture | ✅ | ✅ | ✅ (via the XDG desktop portal) |
-| Window capture | ✅ | ✅ | ❌ |
-| `get_all_targets()` | ✅ displays and windows | ✅ displays and windows | ❌ always returns an empty `Vec` |
-| `excluded_targets` | ❌ not implemented (enumeration works, exclusion is ignored) | ✅ window targets only; display entries are ignored | ❌ nothing to exclude |
-| `output_resolution` | ✅ | ✅ | ❌ not honoured |
-| `crop_area` | ✅ | ✅ | ❌ not honoured |
-| `captures_audio` | ✅ | ✅ | ❌ not implemented |
-| `exclude_current_process_audio` | ❌ declared, not implemented | ❌ declared, not implemented | ❌ declared, not implemented |
+Linux has two capture stacks and picks one per request; every enumerated target
+records the backend that can actually capture it (`scap::LinuxBackend`).
+
+| Feature | Windows | macOS | Linux — X11 (Xorg, XWayland) | Linux — Wayland |
+| --- | --- | --- | --- | --- |
+| Display capture | ✅ | ✅ | ✅ native (`x11rb`, no portal) | ✅ via the XDG desktop portal |
+| Window capture | ✅ | ✅ | ✅ native, by window id | ✅ via the portal picker |
+| `get_all_targets()` | ✅ displays and windows | ✅ displays and windows | ✅ windows and monitors | ❌ always empty (privacy by design) |
+| `crop_area` | ✅ | ✅ | ✅ | ❌ not honoured |
+| `output_resolution` | ✅ | ✅ | ❌ no server-side scaler | ❌ not honoured |
+| `show_cursor` | ✅ | ✅ | ❌ a window grab cannot include the cursor | ✅ |
+| `excluded_targets` | ❌ not implemented (enumeration works, exclusion is ignored) | ✅ window targets only; display entries are ignored | ❌ nothing to exclude | ❌ nothing to exclude |
+| `captures_audio` | ✅ | ✅ | ❌ not implemented | ❌ not implemented |
+| `exclude_current_process_audio` | ❌ declared, not implemented | ❌ declared, not implemented | ❌ declared, not implemented | ❌ declared, not implemented |
 
 Linux specifics:
 
-1. The first `Capturer::build` opens the xdg-desktop-portal screen picker. A cancelled or denied picker is returned as an `Err`, not a panic.
-2. Only one capturer can run per process — the portal session is global.
-3. Frames are delivered as BGRA, regardless of `output_type`.
-4. Window targets, `crop_area`, `output_resolution` and `excluded_targets` are accepted but not honoured yet.
+1. **X11** (an Xorg session, or XWayland): `get_all_targets()` returns real
+   windows and monitors, and capture is native — no picker, no portal, no
+   PipeWire. A `Target::Display` grabs that RandR monitor as a rectangle of the
+   root window; a `Target::Window` grabs that window through XComposite, so it
+   keeps working when the window is partly offscreen or behind another one.
+   `target: None` grabs the whole virtual desktop (narrow it with `crop_area`).
+2. **Wayland**: a Wayland client cannot enumerate other toplevels, read their
+   titles, or see their pixels without the compositor's consent — that is the
+   security model, not a missing feature. Consequently `get_all_targets()`
+   returns an empty `Vec` and window capture means asking the portal for a
+   window: `Options::target = Some(Target::Window(Window::portal_window()))`.
+   The portal shows its own picker on `Capturer::build` and a cancelled or
+   denied picker comes back as an `Err`, never a panic.
+3. Only one *portal* capturer can run per process — the session object is global.
+   X11 capturers are independent and can run side by side.
+4. X11 frames are delivered as BGRA regardless of `output_type`; the portal path
+   negotiates BGRA with the compositor and converts when it hands over something
+   else.
+
+Capturing a specific window on Linux:
+
+```rust
+use scap::capturer::{Capturer, Options};
+use scap::{LinuxBackend, Target};
+
+// X11: pick a window out of the enumeration and capture exactly that one.
+let window = scap::get_all_targets()
+    .into_iter()
+    .find_map(|target| match target {
+        Target::Window(window) if window.backend == LinuxBackend::X11 => Some(window),
+        _ => None,
+    });
+
+// Wayland: no window can be named, so ask the portal picker for one instead.
+let target = match window {
+    Some(window) => Target::Window(window),
+    None => Target::Window(scap::Window::portal_window()),
+};
+
+let capturer = Capturer::build(Options { target: Some(target), ..Default::default() })?;
+```
 
 Windows dirty-region capture is not enabled yet.
 

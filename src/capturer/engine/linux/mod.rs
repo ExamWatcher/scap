@@ -35,10 +35,14 @@ use crate::{
     frame::{BGRAFrame, Frame, VideoFrame},
 };
 
-use self::{error::LinCapError, portal::ScreenCastPortal};
+use self::{
+    error::LinCapError,
+    portal::{ScreenCastPortal, SourceKind},
+};
 
 mod error;
 mod portal;
+mod x11;
 
 /// Depth of the raw-frame hand-off between the PipeWire loop thread and the
 /// conversion worker. Two is enough to keep one frame in flight while another
@@ -592,10 +596,14 @@ fn pipewire_capturer(
     .0
     .into_inner();
 
-    let mut params = [
-        pw::spa::pod::Pod::from_bytes(&values).unwrap(),
-        pw::spa::pod::Pod::from_bytes(&metas_values).unwrap(),
-    ];
+    // `from_bytes` is `Option`, not `Result`: a rejected pod means the
+    // serializer produced something the parser will not accept. That is a
+    // setup failure to report, never a panic on the PipeWire thread.
+    let format_pod = pw::spa::pod::Pod::from_bytes(&values)
+        .ok_or_else(|| LinCapError::new("serialized format pod is invalid".to_owned()))?;
+    let metas_pod = pw::spa::pod::Pod::from_bytes(&metas_values)
+        .ok_or_else(|| LinCapError::new("serialized metas pod is invalid".to_owned()))?;
+    let mut params = [format_pod, metas_pod];
 
     stream.connect(
         Direction::Input,
@@ -660,8 +668,15 @@ impl LinuxCapturer {
         let connection = dbus::blocking::Connection::new_session().map_err(|error| {
             LinCapError::new(format!("could not open a D-Bus session: {error}"))
         })?;
+        // What the picker should offer. A portal-backed `Target::Window` means
+        // "let the user pick a window", so the picker must list windows; asking
+        // for a display narrows it to screens. `Either` (no target) keeps the
+        // historical behaviour. If the portal cannot satisfy the request,
+        // `source_kind` fails loudly instead of silently capturing a screen the
+        // caller did not ask for.
         let stream_id = ScreenCastPortal::new(&connection)
             .show_cursor(options.show_cursor)?
+            .source_kind(portal_source_kind(options))?
             .create_stream()
             .map_err(|error| {
                 LinCapError::new(format!(
@@ -763,8 +778,153 @@ impl Drop for LinuxCapturer {
     }
 }
 
-pub fn create_capturer(options: &Options, tx: FrameSender) -> Result<LinuxCapturer, LinCapError> {
-    LinuxCapturer::new(options, tx)
+/// Which backend a capture request goes to.
+///
+/// The decision is driven by the target the caller named, because enumeration
+/// already recorded which stack can capture each one (see
+/// [`crate::targets::LinuxBackend`]). Only when no target is named do we fall
+/// back to sniffing the session: X11 when there is an X server and no Wayland
+/// compositor, otherwise the portal.
+fn backend_for(options: &Options) -> crate::targets::LinuxBackend {
+    use crate::targets::Target;
+
+    match options.target.as_ref() {
+        Some(Target::Window(window)) => window.backend,
+        Some(Target::Display(display)) => display.backend,
+        None => crate::targets::default_backend(),
+    }
+}
+
+/// Which sources the portal picker should list for this request.
+///
+/// Only reached on the portal path, where a target names no addressable window:
+/// `Target::Window(..)` is the caller saying "capture a window" and is answered by
+/// showing windows in the picker.
+fn portal_source_kind(options: &Options) -> SourceKind {
+    use crate::targets::Target;
+
+    match options.target.as_ref() {
+        Some(Target::Window(_)) => SourceKind::Windows,
+        Some(Target::Display(_)) => SourceKind::Monitors,
+        None => SourceKind::Either,
+    }
+}
+
+/// Resolve `Options::target` into what the X11 backend should grab.
+///
+/// A portal-backed target never reaches this function: [`backend_for`] sends it
+/// to the PipeWire path, where the portal picker decides what is captured.
+fn x11_target(options: &Options) -> x11::X11CaptureTarget {
+    use crate::targets::Target;
+
+    match options.target.as_ref() {
+        Some(Target::Window(window)) => x11::X11CaptureTarget::Window(window.raw_handle),
+        Some(Target::Display(display)) => x11::X11CaptureTarget::Monitor(display.raw_handle),
+        // No target means "the default display", like Windows and macOS: the
+        // primary monitor, not the whole multi-monitor root. A session whose
+        // primary monitor cannot be resolved falls back to the root window
+        // (`Monitor(0)`), which is still better than capturing nothing.
+        None => crate::targets::try_get_main_display()
+            .map(|display| x11::X11CaptureTarget::Monitor(display.raw_handle))
+            .unwrap_or(x11::X11CaptureTarget::Monitor(0)),
+    }
+}
+
+/// The Linux capture engine: one of the two stacks, chosen per request.
+pub enum LinuxEngine {
+    /// XDG desktop portal + PipeWire (Wayland, or X11 with no X server access).
+    Portal(LinuxCapturer),
+    /// Native X11/XCB window or monitor capture.
+    ///
+    /// Boxed: the X11 backend keeps the whole connection/geometry state inline
+    /// (~600 bytes) while the portal variant is ~128, and there is exactly one
+    /// of these per process — one allocation at build time is cheaper than every
+    /// `Engine` (and every move of it) carrying the largest variant's footprint.
+    X11(Box<x11::X11Capturer>),
+}
+
+impl LinuxEngine {
+    pub fn start_capture(&mut self) {
+        match self {
+            LinuxEngine::Portal(capturer) => capturer.start_capture(),
+            LinuxEngine::X11(capturer) => capturer.start_capture(),
+        }
+    }
+
+    pub fn stop_capture(&mut self) {
+        match self {
+            LinuxEngine::Portal(capturer) => capturer.stop_capture(),
+            LinuxEngine::X11(capturer) => capturer.stop_capture(),
+        }
+    }
+}
+
+/// Dispatch is decided once, from the target itself, so the two stacks can never
+/// disagree about which one should have captured a request.
+#[cfg(test)]
+mod dispatch_tests {
+    use super::{Options, backend_for};
+    use crate::targets::{Display, LinuxBackend, Target, Window};
+
+    fn with_target(target: Target) -> Options {
+        Options {
+            target: Some(target),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_target_carries_its_own_backend() {
+        let x11_window = Window {
+            id: 42,
+            title: "editor".to_owned(),
+            raw_handle: 42,
+            backend: LinuxBackend::X11,
+        };
+        assert_eq!(
+            backend_for(&with_target(Target::Window(x11_window))),
+            LinuxBackend::X11
+        );
+
+        let portal_display = Display {
+            id: 0,
+            title: String::new(),
+            raw_handle: 0,
+            backend: LinuxBackend::Portal,
+        };
+        assert_eq!(
+            backend_for(&with_target(Target::Display(portal_display))),
+            LinuxBackend::Portal
+        );
+    }
+
+    /// Window capture on Wayland goes through the picker: the placeholder must
+    /// never look like an addressable X11 window, or the engine would try to
+    /// grab window `0` from the X server.
+    #[test]
+    fn a_portal_window_request_never_routes_to_x11() {
+        let request = Window::portal_window();
+        assert_eq!(request.raw_handle, 0);
+        assert_eq!(
+            backend_for(&with_target(Target::Window(request))),
+            LinuxBackend::Portal
+        );
+    }
+}
+
+/// Builds the capture backend this request needs.
+///
+/// The portal path is blocking and may show the system picker; the X11 path
+/// connects to `$DISPLAY` and does not prompt. Both report every failure as an
+/// `Err` so `Capturer::build` can surface it.
+pub fn create_capturer(options: &Options, tx: FrameSender) -> Result<LinuxEngine, LinCapError> {
+    match backend_for(options) {
+        crate::targets::LinuxBackend::X11 => x11::create_capturer(options, tx, x11_target(options))
+            .map(|capturer| LinuxEngine::X11(Box::new(capturer))),
+        crate::targets::LinuxBackend::Portal => {
+            LinuxCapturer::new(options, tx).map(LinuxEngine::Portal)
+        }
+    }
 }
 
 #[cfg(test)]

@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Linux: native X11 window and monitor capture (`x11rb`, no portal, no picker). `get_all_targets()` now returns real X11 windows and RandR monitors, and `Options::target` accepts a specific window, which is captured through XComposite so obscured or partly offscreen windows still yield their contents.
+- Linux on Wayland: window capture through the XDG desktop portal picker, requested with `Target::Window(Window::portal_window())`; `SelectSources` now asks for window sources instead of advertising every available type.
+- Added `scap::LinuxBackend` (`X11` / `Portal`) and a `backend`/`raw_handle` field on Linux `Window`/`Display`, so the capture stack is decided from the target itself rather than from environment sniffing at capture time.
 - Added a CI pipeline that runs formatting, clippy, nextest and doc tests on Linux, Windows and macOS, plus an MSRV check and a dependency audit.
 - Added `examples/profile_frames.rs`, a display-free harness that measures the per-frame conversion and crop helpers (ms/frame and GB/s) with no capture permission, portal prompt or display attached.
 - Added optional [`hotpath`](https://hotpath.rs) profiling behind a `hotpath` feature: `#[hotpath::measure]` on the per-frame entry points of all three engines and on the bounded frame queue, plus `hotpath-alloc`/`hotpath-cpu` sub-features. `cargo run --release --example profile_frames --features hotpath,hotpath-alloc` prints a per-function timing, allocation and thread report. With the feature off the dependency is not compiled at all.

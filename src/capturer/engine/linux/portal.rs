@@ -333,9 +333,126 @@ macro_rules! match_response {
     };
 }
 
+/// Source-type bits of `org.freedesktop.portal.ScreenCast`.
+///
+/// Per the portal spec `AvailableSourceTypes` (read-only property) and the
+/// `SelectSources` `types` option share one bitmask with these values:
+/// `MONITOR = 1`, `WINDOW = 2`, `VIRTUAL = 4`. Later portal versions may add
+/// bits; every use below ANDs against the advertised mask, so an unknown bit is
+/// simply never requested instead of being guessed at.
+const SOURCE_TYPE_MONITOR: u32 = 1;
+const SOURCE_TYPE_WINDOW: u32 = 2;
+const SOURCE_TYPE_VIRTUAL: u32 = 4;
+
+/// Which kind of source the portal's picker should offer.
+///
+/// The choice is not cosmetic: on Wayland this picker is the only legal way to
+/// name a capture target, so the caller has to be able to ask for the picker it
+/// can actually use.
+// No in-tree constructor yet: the engine picks a `SourceKind` from its own
+// options in a separate change, so until then only `Either` is built here.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceKind {
+    /// Whole screens only: the picker lists one entry per monitor.
+    Monitors,
+    /// Individual windows only: the picker lists the open windows (and, on
+    /// portals that allow it, lets the user click one on screen).
+    Windows,
+    /// Both kinds in one picker, so the user picks a monitor or a window. This
+    /// is the default and keeps the pre-selection behaviour for old callers.
+    Either,
+}
+
+/// Reduce the portal's `AvailableSourceTypes` mask to what `kind` may request.
+///
+/// Pure so the rules can be unit-tested without D-Bus; `None` means the portal
+/// cannot satisfy the request and the caller must report an error rather than
+/// fall back to something the user did not ask for.
+fn resolve_types(available: u32, kind: SourceKind) -> Option<u32> {
+    match kind {
+        // A monitor is the natural answer. `VIRTUAL` is accepted as a fallback
+        // because a virtual source is still a whole-screen source; the picker
+        // text differs, the capture is what the caller wanted.
+        SourceKind::Monitors => {
+            if available & SOURCE_TYPE_MONITOR != 0 {
+                Some(SOURCE_TYPE_MONITOR)
+            } else if available & SOURCE_TYPE_VIRTUAL != 0 {
+                Some(SOURCE_TYPE_VIRTUAL)
+            } else {
+                None
+            }
+        }
+        // No fallback at all: the caller asked for a window, so silently
+        // requesting a monitor would capture the whole desktop instead of one
+        // window — a wrong result is worse than a clear error.
+        SourceKind::Windows => {
+            if available & SOURCE_TYPE_WINDOW != 0 {
+                Some(SOURCE_TYPE_WINDOW)
+            } else {
+                None
+            }
+        }
+        // Mask the request with the advertised mask so `Either` never names a
+        // type the portal did not offer. `VIRTUAL` is deliberately excluded:
+        // it is not what "either" means here, and advertising it would widen
+        // the picker beyond screens and windows.
+        SourceKind::Either => {
+            let wanted = available & (SOURCE_TYPE_MONITOR | SOURCE_TYPE_WINDOW);
+            if wanted == 0 { None } else { Some(wanted) }
+        }
+    }
+}
+
+/// Spell out a source-type mask for error messages.
+fn describe_source_types(mask: u32) -> String {
+    let mut names = Vec::new();
+    if mask & SOURCE_TYPE_MONITOR != 0 {
+        names.push("monitor");
+    }
+    if mask & SOURCE_TYPE_WINDOW != 0 {
+        names.push("window");
+    }
+    if mask & SOURCE_TYPE_VIRTUAL != 0 {
+        names.push("virtual");
+    }
+    if names.is_empty() {
+        // Covers both "advertises nothing" and "advertises only bits this crate
+        // was not written for"; the raw mask is then the only useful fact.
+        format!("none (raw mask {mask})")
+    } else {
+        names.join(", ")
+    }
+}
+
+/// The message for a `SourceKind` the portal cannot satisfy.
+///
+/// `Windows` gets its own wording because the user needs to be pointed at a
+/// route that works, and because a silent fallback to a monitor would capture
+/// the whole screen under a request for a single window.
+fn unsupported_kind_message(available: u32, kind: SourceKind) -> String {
+    let offered = describe_source_types(available);
+    match kind {
+        SourceKind::Windows => format!(
+            "this desktop's portal does not support window capture; use screen capture or X11 \
+             instead (available source types: {offered})"
+        ),
+        SourceKind::Monitors | SourceKind::Either => format!(
+            "this desktop's portal offers no source type scap can capture (available source \
+             types: {offered})"
+        ),
+    }
+}
+
 pub struct ScreenCastPortal<'a> {
     proxy: Proxy<'a, &'a Connection>,
     cursor_mode: u32,
+    /// What the caller asked for; `Either` until `source_kind` says otherwise.
+    source_kind: SourceKind,
+    /// The validated mask, i.e. the resolved answer for `source_kind`. `None`
+    /// while the choice has not been checked against the portal yet, which is
+    /// the state `new` leaves behind because it cannot return an error.
+    source_types: Option<u32>,
 }
 
 impl<'a> ScreenCastPortal<'a> {
@@ -349,7 +466,38 @@ impl<'a> ScreenCastPortal<'a> {
         Self {
             proxy,
             cursor_mode: 1,
+            source_kind: SourceKind::Either,
+            source_types: None,
         }
+    }
+
+    /// Read the portal's `AvailableSourceTypes` bitmask.
+    ///
+    /// The property is served by another process, so a portal that does not
+    /// implement it (or a connection that died) is reported as a readable
+    /// `LinCapError` here instead of surfacing as a bare `dbus::Error` or a
+    /// panic further down.
+    fn available_source_types(&self) -> Result<u32, LinCapError> {
+        self.proxy.available_source_types().map_err(|error| {
+            LinCapError::new(format!(
+                "could not query the portal's available source types: {error}"
+            ))
+        })
+    }
+
+    /// The mask `SelectSources` should send, validating the default lazily.
+    ///
+    /// `new` returns `Self` and therefore cannot query the portal, so the
+    /// default `Either` is resolved on first use; an explicit `source_kind`
+    /// already stored the answer and does not hit D-Bus again.
+    fn resolved_types(&self) -> Result<u32, LinCapError> {
+        if let Some(types) = self.source_types {
+            return Ok(types);
+        }
+
+        let available = self.available_source_types()?;
+        resolve_types(available, self.source_kind)
+            .ok_or_else(|| LinCapError::new(unsupported_kind_message(available, self.source_kind)))
     }
 
     fn create_session_args(&self) -> arg::PropMap {
@@ -365,15 +513,18 @@ impl<'a> ScreenCastPortal<'a> {
         map
     }
 
-    fn select_sources_args(&self) -> Result<arg::PropMap, dbus::Error> {
+    fn select_sources_args(&self) -> Result<arg::PropMap, LinCapError> {
         let mut map = arg::PropMap::new();
         map.insert(
             String::from("handle_token"),
             Variant(Box::new(request_token())),
         );
+        // The resolved mask, not the raw `AvailableSourceTypes`: advertising
+        // every supported type is what made the picker show monitors to a
+        // caller that wanted a window.
         map.insert(
             String::from("types"),
-            Variant(Box::new(self.proxy.available_source_types()?)),
+            Variant(Box::new(self.resolved_types()?)),
         );
         map.insert(String::from("multiple"), Variant(Box::new(false)));
         map.insert(
@@ -475,12 +626,7 @@ impl<'a> ScreenCastPortal<'a> {
     fn select_sources(&self, session_handle: dbus::Path) -> Result<(), LinCapError> {
         let request_handle = self
             .proxy
-            .select_sources(
-                session_handle,
-                self.select_sources_args().map_err(|error| {
-                    LinCapError::new(format!("could not prepare SelectSources: {error}"))
-                })?,
-            )
+            .select_sources(session_handle, self.select_sources_args()?)
             .map_err(|error| LinCapError::new(format!("SelectSources failed: {error}")))?;
 
         let res = Self::handle_req_response(
@@ -552,6 +698,26 @@ impl<'a> ScreenCastPortal<'a> {
 
         Err(LinCapError::new(message))
     }
+
+    /// Choose which kind of source the portal picker should offer.
+    ///
+    /// Mirrors `show_cursor`'s consuming style, but unlike the cursor mode this
+    /// cannot be answered from a constant: the mask depends on what this
+    /// desktop's portal advertises, so the request is validated against
+    /// `AvailableSourceTypes` right here and the resolved mask is what
+    /// `SelectSources` later sends.
+    // Public API for the engine's window-capture path, which is wired up
+    // separately; no in-tree caller exists yet.
+    #[allow(dead_code)]
+    pub fn source_kind(mut self, kind: SourceKind) -> Result<Self, LinCapError> {
+        let available = self.available_source_types()?;
+        let resolved = resolve_types(available, kind)
+            .ok_or_else(|| LinCapError::new(unsupported_kind_message(available, kind)))?;
+
+        self.source_kind = kind;
+        self.source_types = Some(resolved);
+        Ok(self)
+    }
 }
 
 /// Block until the `Response` callback filled `response` or `deadline` passes.
@@ -592,4 +758,141 @@ fn lock_response(
     response
         .lock()
         .map_err(|error| LinCapError::new(format!("portal response mutex was poisoned: {error}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        SOURCE_TYPE_MONITOR, SOURCE_TYPE_VIRTUAL, SOURCE_TYPE_WINDOW, SourceKind,
+        describe_source_types, resolve_types, unsupported_kind_message,
+    };
+
+    /// Everything a portal could advertise, including bits this crate ignores.
+    const ALL: u32 = SOURCE_TYPE_MONITOR | SOURCE_TYPE_WINDOW | SOURCE_TYPE_VIRTUAL;
+
+    #[test]
+    fn portal_supporting_everything_honours_each_request() {
+        assert_eq!(
+            resolve_types(ALL, SourceKind::Monitors),
+            Some(SOURCE_TYPE_MONITOR)
+        );
+        assert_eq!(
+            resolve_types(ALL, SourceKind::Windows),
+            Some(SOURCE_TYPE_WINDOW)
+        );
+        assert_eq!(
+            resolve_types(ALL, SourceKind::Either),
+            Some(SOURCE_TYPE_MONITOR | SOURCE_TYPE_WINDOW)
+        );
+    }
+
+    #[test]
+    fn monitor_only_portal_offers_screens_and_refuses_windows() {
+        let available = SOURCE_TYPE_MONITOR;
+        assert_eq!(
+            resolve_types(available, SourceKind::Monitors),
+            Some(SOURCE_TYPE_MONITOR)
+        );
+        // No silent fallback: asking for a window on a monitor-only portal fails.
+        assert_eq!(resolve_types(available, SourceKind::Windows), None);
+        assert_eq!(
+            resolve_types(available, SourceKind::Either),
+            Some(SOURCE_TYPE_MONITOR)
+        );
+    }
+
+    #[test]
+    fn window_only_portal_supports_windows_but_not_monitors() {
+        let available = SOURCE_TYPE_WINDOW;
+        assert_eq!(
+            resolve_types(available, SourceKind::Windows),
+            Some(SOURCE_TYPE_WINDOW)
+        );
+        // Neither a monitor nor a virtual source exists, so `Monitors` fails
+        // instead of requesting a window the caller did not ask for.
+        assert_eq!(resolve_types(available, SourceKind::Monitors), None);
+        assert_eq!(
+            resolve_types(available, SourceKind::Either),
+            Some(SOURCE_TYPE_WINDOW)
+        );
+    }
+
+    #[test]
+    fn monitor_and_virtual_portal_prefers_the_monitor() {
+        let available = SOURCE_TYPE_MONITOR | SOURCE_TYPE_VIRTUAL;
+        assert_eq!(
+            resolve_types(available, SourceKind::Monitors),
+            Some(SOURCE_TYPE_MONITOR)
+        );
+    }
+
+    #[test]
+    fn virtual_only_portal_still_satisfies_monitors() {
+        let available = SOURCE_TYPE_VIRTUAL;
+        // A virtual source is still a whole-screen source, so it is accepted.
+        assert_eq!(
+            resolve_types(available, SourceKind::Monitors),
+            Some(SOURCE_TYPE_VIRTUAL)
+        );
+        // There is no window to name, so window capture is refused.
+        assert_eq!(resolve_types(available, SourceKind::Windows), None);
+        // `Either` never widens beyond monitors and windows, so an empty
+        // intersection is an error rather than a surprise virtual source.
+        assert_eq!(resolve_types(available, SourceKind::Either), None);
+    }
+
+    #[test]
+    fn portal_without_any_source_type_fails_for_every_kind() {
+        for kind in [
+            SourceKind::Monitors,
+            SourceKind::Windows,
+            SourceKind::Either,
+        ] {
+            assert_eq!(resolve_types(0, kind), None, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn either_never_names_a_type_the_portal_did_not_advertise() {
+        for available in 0..=ALL {
+            let Some(mask) = resolve_types(available, SourceKind::Either) else {
+                continue;
+            };
+            assert_eq!(
+                mask & !available,
+                0,
+                "mask {mask} exceeds available {available}"
+            );
+            // Monitors and windows only: `Either` must not leak `VIRTUAL` in.
+            assert_eq!(mask & !(SOURCE_TYPE_MONITOR | SOURCE_TYPE_WINDOW), 0);
+        }
+    }
+
+    #[test]
+    fn unknown_bits_are_never_requested() {
+        // A future portal bit (8) is advertised but matches none of our kinds.
+        assert_eq!(
+            resolve_types(SOURCE_TYPE_MONITOR | 8, SourceKind::Monitors),
+            Some(SOURCE_TYPE_MONITOR)
+        );
+        assert_eq!(
+            resolve_types(SOURCE_TYPE_MONITOR | 8, SourceKind::Either),
+            Some(SOURCE_TYPE_MONITOR)
+        );
+        assert_eq!(resolve_types(8, SourceKind::Either), None);
+    }
+
+    #[test]
+    fn error_messages_name_what_the_portal_does_support() {
+        let message = unsupported_kind_message(SOURCE_TYPE_MONITOR, SourceKind::Windows);
+        assert!(message.contains("window capture"), "{message}");
+        assert!(message.contains("X11"), "{message}");
+        assert!(message.contains("monitor"), "{message}");
+
+        let empty = unsupported_kind_message(0, SourceKind::Either);
+        assert!(empty.contains("raw mask 0"), "{empty}");
+
+        assert_eq!(describe_source_types(ALL), "monitor, window, virtual");
+        assert_eq!(describe_source_types(0), "none (raw mask 0)");
+    }
 }
