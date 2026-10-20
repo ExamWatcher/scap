@@ -20,7 +20,8 @@ use windows_capture::{
     window::Window as WCWindow,
 };
 
-#[derive(Debug)]
+// No `Debug` derive: with the `hotpath` feature `FrameSender` is hotpath's
+// instrumented `SyncSender`, which does not implement `Debug`.
 struct Capturer {
     pub tx: FrameSender,
     /// Area every frame is cropped to. Never optional: `get_crop_area`
@@ -204,7 +205,9 @@ impl WCStream {
     }
 }
 
-#[derive(Clone, Debug)]
+// `Clone` is required by the `GraphicsCaptureApiHandler` flags contract; no
+// `Debug` for the same reason as `Capturer` above.
+#[derive(Clone)]
 struct FlagStruct {
     pub tx: FrameSender,
     /// Always the real crop rect; `get_crop_area` is total (full target rect
@@ -258,10 +261,11 @@ pub fn create_capturer(
     };
 
     let draw_border = if GraphicsCaptureApi::is_border_settings_supported().unwrap_or(false) {
-        options
-            .show_highlight
-            .then_some(DrawBorderSettings::WithBorder)
-            .unwrap_or(DrawBorderSettings::WithoutBorder)
+        if options.show_highlight {
+            DrawBorderSettings::WithBorder
+        } else {
+            DrawBorderSettings::WithoutBorder
+        }
     } else {
         DrawBorderSettings::Default
     };
@@ -460,7 +464,7 @@ fn build_audio_stream(
     let supported_config = output_device
         .default_output_config()
         .map_err(CreateCapturerError::AudioStreamConfig)?;
-    let config = supported_config.clone().into();
+    let config = supported_config.into();
 
     let stream = output_device
         .build_input_stream_raw(
@@ -572,10 +576,9 @@ fn spawn_audio_stream(
 
             // Bounded queue: drop audio when a slow consumer is behind;
             // stop only when the receiver is gone.
-            match tx.try_send(Frame::Audio(frame)) {
-                Err(mpsc::TrySendError::Disconnected(_)) => return,
-                _ => {}
-            };
+            if let Err(mpsc::TrySendError::Disconnected(_)) = tx.try_send(Frame::Audio(frame)) {
+                return;
+            }
         }
     });
 }
