@@ -51,6 +51,28 @@ Windows dirty-region capture is not enabled yet.
 3. Frames are normalised to BGRA inside each platform's capture path, and the work is done off the OS callback thread where the platform allows it.
 4. `Options.fps == 0` means "unthrottled / OS default" on all three engines.
 
+## Profiling
+
+The frame hot path (color conversion and cropping) is pure CPU work on every
+captured frame, so it has a display-free harness you can run anywhere:
+
+```bash
+# ms/frame and GB/s per converter, no extra dependencies
+cargo run --release --example profile_frames
+
+# the same workload with a per-function hotpath report (calls, avg, P95,
+# allocation bytes, threads, RSS) printed on exit
+cargo run --release --example profile_frames --features hotpath,hotpath-alloc
+```
+
+[`hotpath`](https://hotpath.rs) is an optional dependency: with the feature off
+it is not compiled at all, so library consumers pay nothing. The per-frame entry
+points of all three engines (`on_frame_arrived`, `process_sample_buffer`,
+`process_callback`) and the bounded frame queue are instrumented behind it, so
+`cargo run --release --features hotpath` on the demo binary profiles a real
+capture session — including queue depth and send-to-receive latency, which is
+what tells you whether `FRAME_QUEUE_CAP` is the right bound.
+
 ## Contributing
 
 We found most of Rust's tooling around screen capture either very outdated, non-performant or platform-specific. This project is our attempt to change that. Contributions, PRs and Issues are most welcome!

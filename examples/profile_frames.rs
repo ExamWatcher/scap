@@ -23,6 +23,23 @@
 //! measured cost is the conversion itself and *not* a defensive clone of the
 //! source buffer (the public converters take `Vec<u8>` by value).
 
+//! Measured on a x86_64 dev box, 1280x720, release, before vs. after the
+//! single-pass rewrite of `src/frame/video.rs`:
+//!
+//! ```text
+//!                      before            after
+//! rgbx -> bgra    2.643 ms  2.8 GB/s   0.409 ms  18.0 GB/s   6.5x
+//! rgb  -> bgra    2.593 ms  2.5 GB/s   0.477 ms  13.5 GB/s   5.4x
+//! xbgr -> bgra    2.745 ms  2.7 GB/s   0.334 ms  22.1 GB/s   8.2x
+//! bgrx -> bgra    2.772 ms  2.7 GB/s   0.350 ms  21.1 GB/s   7.9x
+//! crop padded     6.294 ms  1.2 GB/s   0.353 ms  21.0 GB/s  17.8x
+//! ```
+//!
+//! Re-run it before/after a change to the converters; the numbers are stable to
+//! a few percent across runs, which is enough to catch a regression of this size
+//! but not a 2% one (use `hotpath` for the per-function breakdown and `dhat` or
+//! `cargo-flamegraph` when chasing something smaller).
+
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 

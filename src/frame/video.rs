@@ -225,31 +225,37 @@ fn append_rgb(src: &[u8], dst: &mut Vec<u8>, shuffle: impl Fn(u32) -> u32) {
 // ---------------------------------------------------------------------------
 
 /// Append tightly-packed RGBx pixels to `dst` as opaque BGRA.
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn rgbx_to_bgra_into(src: &[u8], dst: &mut Vec<u8>) {
     append_bgra::<4>(src, dst, rgb_to_bgra_word);
 }
 
 /// Append tightly-packed RGB pixels to `dst` as opaque BGRA.
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn rgb_to_bgra_into(src: &[u8], dst: &mut Vec<u8>) {
     append_bgra::<3>(src, dst, rgb_to_bgra_word);
 }
 
 /// Append tightly-packed XBGR pixels to `dst` as opaque BGRA.
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn xbgr_to_bgra_into(src: &[u8], dst: &mut Vec<u8>) {
     append_bgra::<4>(src, dst, xbgr_to_bgra_word);
 }
 
 /// Append tightly-packed BGRx pixels to `dst` as opaque BGRA.
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn bgrx_to_bgra_into(src: &[u8], dst: &mut Vec<u8>) {
     append_bgra::<4>(src, dst, bgrx_to_bgra_word);
 }
 
 /// Append BGRA pixels to `dst` as RGB (alpha dropped, channels reordered).
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn bgra_to_rgb_into(src: &[u8], dst: &mut Vec<u8>) {
     append_rgb(src, dst, bgra_to_rgb_word);
 }
 
 /// Append BGRA pixels to `dst` as BGR (alpha dropped, channels unchanged).
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn drop_alpha_into(src: &[u8], dst: &mut Vec<u8>) {
     append_rgb(src, dst, bgra_to_bgr_word);
 }
@@ -266,6 +272,7 @@ pub(crate) fn drop_alpha_into(src: &[u8], dst: &mut Vec<u8>) {
 /// original buffer (the behaviour of the old `get_cropped_data`). `width` is
 /// clamped to `cur_width`: cropping cannot invent columns that are not in the
 /// source row.
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn crop_rows_into(
     src: &[u8],
     cur_width: usize,
