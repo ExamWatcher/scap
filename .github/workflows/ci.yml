@@ -1,0 +1,188 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+# Workflow-level default: every job only needs to read the repo. The security
+# audit below widens this for itself.
+permissions:
+  contents: read
+
+# One run per ref: a new push supersedes the previous in-flight run instead of
+# queueing behind it.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fmt:
+    name: Format
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libpipewire-0.3-dev \
+            libspa-0.2-dev \
+            libdbus-1-dev \
+            libclang-dev
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@v2
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  hotpath:
+    name: Profiling build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libpipewire-0.3-dev \
+            libspa-0.2-dev \
+            libdbus-1-dev \
+            libclang-dev
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          # Separate cache key: enabling the profiler pulls a different
+          # dependency graph (hotpath, hdrhistogram, quanta, tiny_http, ...).
+          shared-key: hotpath
+      # `hotpath` is optional and feature-gated, so the profiling path is only
+      # compiled when explicitly requested. Without this job a broken
+      # `#[cfg(feature = "hotpath")]` seam would only be found locally, after
+      # the profiling build had already rotted.
+      - name: Check all targets with profiling enabled
+        run: cargo check --all-targets --features hotpath,hotpath-alloc
+      # The harness must also run with the feature OFF: that is how a
+      # contributor gets baseline timings with no extra dependencies, and it
+      # keeps the `cfg_attr` fallbacks honest.
+      - name: Run the frame hot-path harness (unprofiled)
+        run: cargo run --release --example profile_frames
+
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    # Deliberately not `continue-on-error`: a job that cannot build or test on
+    # an OS must turn the run red, not be silently tolerated.
+    continue-on-error: false
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      # PipeWire/dbus/clang are only needed for the Linux backend; the Windows
+      # (windows-capture) and macOS (ScreenCaptureKit) backends need no system
+      # packages beyond what the runner images already ship, and both images
+      # satisfy their backend's minimum OS (Windows 10 1903+, macOS 12.3+), so
+      # only the dependency step below is gated per-OS. The unit tests in
+      # src/frame/video.rs are pure pixel-conversion tests: they never open a
+      # capture session, so they need neither screen-recording permission nor a
+      # desktop session.
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libpipewire-0.3-dev \
+            libspa-0.2-dev \
+            libdbus-1-dev \
+            libclang-dev
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@v2
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+      - name: Run tests
+        run: cargo nextest run --workspace --no-fail-fast
+      - name: Run doc tests
+        run: cargo test --workspace --doc
+
+  msrv:
+    name: MSRV (1.85.0)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # Pins the `rust-version` declared in Cargo.toml (edition 2024 requires
+      # 1.85). A plain `check` of the library is enough to catch a raised MSRV.
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.85.0
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libpipewire-0.3-dev \
+            libspa-0.2-dev \
+            libdbus-1-dev \
+            libclang-dev
+      - name: Check the crate on the declared MSRV
+        run: cargo check --lib
+
+  audit:
+    name: Security audit
+    # Only on pull requests: the advisory database changes independently of
+    # this repo, so gating pushes on it would turn `main` red without any code
+    # change. PRs are the actionable place to surface a vulnerable transitive
+    # dependency, and the check annotates rather than blocking merged history.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    # `checks: write` lets audit-check publish its findings as a check run.
+    permissions:
+      checks: write
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Audit Cargo dependencies
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}

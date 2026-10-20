@@ -18,6 +18,13 @@ pub type ChannelItem = (
 #[cfg(not(target_os = "macos"))]
 pub type ChannelItem = Frame;
 
+/// Dimensions (in pixels) the engine will deliver frames in for `options`.
+///
+/// Pure: it only reads `options`, so it can be called before/after a capture
+/// without disturbing engine state.
+///
+/// Linux has no equivalent calculation (the portal negotiates the buffer size),
+/// so it always reports `[0, 0]` there instead of guessing.
 #[allow(unused_variables)]
 pub fn get_output_frame_size(options: &Options) -> [u32; 2] {
     #[cfg(target_os = "macos")]
@@ -73,11 +80,20 @@ impl Engine {
 
         #[cfg(target_os = "windows")]
         {
-            let win = win::create_capturer(&options, tx).unwrap();
-            return Ok(Engine {
+            // Audio device / Graphics Capture setup is fallible (no default
+            // output device, no audio endpoint, capture unsupported...); it must
+            // surface as `CapturerBuildError` so `Capturer::build` can report it,
+            // never as a panic escaping the public API. `options` is only ever
+            // read, so pass the reference through without re-borrowing it.
+            //
+            // Tail expression (no `return`) so every platform arm of `new` has
+            // the same shape.
+            let win = win::create_capturer(options, tx)
+                .map_err(|error| CapturerBuildError::Engine(error.to_string()))?;
+            Ok(Engine {
                 win,
                 options: (*options).clone(),
-            });
+            })
         }
 
         #[cfg(target_os = "linux")]
@@ -104,8 +120,11 @@ impl Engine {
 
         #[cfg(target_os = "windows")]
         {
-            self.win.start_capture();
-            return Ok(());
+            // `WCStream::start_capture` reports capture/audio-thread start
+            // failures; propagate instead of reporting a success that never
+            // produces a frame (the caller's `running` latch depends on this).
+            self.win.start_capture()?;
+            Ok(())
         }
 
         #[cfg(target_os = "linux")]
@@ -120,7 +139,13 @@ impl Engine {
         {
             use futures_executor::block_on;
 
-            block_on(self.mac.2.stop()).expect("Failed to stop capture");
+            // A failed stop must not abort the caller's teardown: `stop` is
+            // reached from `Capturer::stop_capture` and from `Drop`, and a panic
+            // raised inside a drop while already unwinding aborts the process.
+            // Log the error and let the remaining teardown run.
+            if let Err(error) = block_on(self.mac.2.stop()) {
+                eprintln!("scap: failed to stop the ScreenCaptureKit stream: {error:?}");
+            }
         }
 
         #[cfg(target_os = "windows")]
@@ -134,7 +159,9 @@ impl Engine {
         }
     }
 
-    pub fn get_output_frame_size(&mut self) -> [u32; 2] {
+    /// Engine-side half of `Capturer::get_output_frame_size`; read-only, so it
+    /// takes `&self` (it never mutates the engine or the capture).
+    pub fn get_output_frame_size(&self) -> [u32; 2] {
         get_output_frame_size(&self.options)
     }
 

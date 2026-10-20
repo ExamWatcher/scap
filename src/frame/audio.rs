@@ -11,6 +11,10 @@ pub struct AudioFrame {
 }
 
 impl AudioFrame {
+    // Constructed only by the Windows (WASAPI/cpal) and macOS (ScreenCaptureKit)
+    // audio paths; on Linux nothing produces an AudioFrame yet, so the whole
+    // constructor is dead code there rather than a portability bug.
+    #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
     pub(crate) fn new(
         format: AudioFormat,
         channels: u16,

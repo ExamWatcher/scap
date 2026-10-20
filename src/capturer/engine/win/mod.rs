@@ -1,12 +1,12 @@
 use crate::{
-    capturer::{Area, FrameSender, Options, Point, Resolution, Size},
+    capturer::{Area, CapturerBuildError, FrameSender, Options, Point, Resolution, Size},
     frame::{AudioFormat, AudioFrame, BGRAFrame, Frame, FrameType, VideoFrame},
     targets::{self, Target},
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::Instant;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 use std::{cmp, time::Duration};
 use windows_capture::{
     capture::{CaptureControl, Context, GraphicsCaptureApiHandler},
@@ -23,7 +23,10 @@ use windows_capture::{
 #[derive(Debug)]
 struct Capturer {
     pub tx: FrameSender,
-    pub crop: Option<Area>,
+    /// Area every frame is cropped to. Never optional: `get_crop_area`
+    /// already falls back to the full target rect when `Options.crop_area`
+    /// is `None`, so there is no "capture everything" variant to handle.
+    pub crop: Area,
     pub start_time: (Instant, SystemTime),
     /// Minimum time between two queued frames, from `Options.fps`.
     ///
@@ -63,6 +66,7 @@ impl GraphicsCaptureApiHandler for Capturer {
         })
     }
 
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     fn on_frame_arrived(
         &mut self,
         frame: &mut WCFrame,
@@ -82,88 +86,74 @@ impl GraphicsCaptureApiHandler for Capturer {
             return Ok(());
         }
         self.last_sent = Some(now);
+        // Extra (beyond the brief): `checked_add` only fails if the elapsed
+        // time overflows the `SystemTime` range, but nothing on the OS capture
+        // thread may panic — fall back to the capture start instant.
         let display_time = self
             .start_time
             .1
             .checked_add(self.start_time.0.elapsed())
-            .unwrap();
+            .unwrap_or(self.start_time.1);
 
-        match &self.crop {
-            Some(cropped_area) => {
-                // get the cropped area
-                let start_x = cropped_area.origin.x as u32;
-                let start_y = cropped_area.origin.y as u32;
-                let end_x = (cropped_area.origin.x + cropped_area.size.width) as u32;
-                let end_y = (cropped_area.origin.y + cropped_area.size.height) as u32;
+        // `self.crop` is never absent (see `Capturer::crop`), so the old
+        // `match self.crop { Some(..) => .., None => .. }` had an arm that
+        // could never run — it also kept a duplicate full-frame `to_vec()`
+        // body (plus a `buffer().unwrap()`) alive for dead code. One path.
+        let cropped_area = &self.crop;
+        let start_x = cropped_area.origin.x as u32;
+        let start_y = cropped_area.origin.y as u32;
+        let end_x = (cropped_area.origin.x + cropped_area.size.width) as u32;
+        let end_y = (cropped_area.origin.y + cropped_area.size.height) as u32;
 
-                // crop the frame
-                let cropped_buffer = frame
-                    .buffer_crop(start_x, start_y, end_x, end_y)
-                    .expect("Failed to crop buffer");
-
-                // get raw frame buffer, avoiding a second full-frame copy when
-                // the mapped rows carry padding: `as_nopadding_buffer` depads
-                // exactly `w*h*4` bytes into the scratch Vec, so move that
-                // Vec into the frame instead of `to_vec()`-ing it again
-                // (one transient full-frame alloc+memcpy saved per delivered
-                // frame). Without padding it borrows the mapped texture, so
-                // that case still copies out with `to_vec()`.
-                let mut nopadding_buf = Vec::new();
-                let frame_data = if cropped_buffer.has_padding() {
-                    // The return value just reborrows the scratch Vec, so
-                    // discard it and move the Vec into the frame.
-                    let _ = cropped_buffer.as_nopadding_buffer(&mut nopadding_buf);
-                    debug_assert_eq!(
-                        nopadding_buf.len(),
-                        (end_x - start_x) as usize * (end_y - start_y) as usize * 4
-                    );
-                    nopadding_buf
-                } else {
-                    cropped_buffer
-                        .as_nopadding_buffer(&mut nopadding_buf)
-                        .to_vec()
-                };
-
-                let _current_time = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .expect("Failed to get current time")
-                    .as_nanos() as u64;
-
-                let bgr_frame = BGRAFrame {
-                    display_time,
-                    width: cropped_area.size.width as i32,
-                    height: cropped_area.size.height as i32,
-                    data: frame_data,
-                };
-
-                // Bounded queue: drop the newest frame when a slow consumer
-                // is behind (prevents unbounded memory growth / OOM).
-                let _ = self.tx.try_send(Frame::Video(VideoFrame::BGRA(bgr_frame)));
+        // Crop the frame. A failure is survivable (a window resize or DPI
+        // change can leave the stored area outside the frame, and D3D
+        // staging can fail), so log and skip this frame: panicking here
+        // would unwind the OS capture thread and end the capture session.
+        let cropped_buffer = match frame.buffer_crop(start_x, start_y, end_x, end_y) {
+            Ok(buffer) => buffer,
+            Err(error) => {
+                eprintln!("Failed to crop frame buffer: {error}");
+                return Ok(());
             }
-            None => {
-                // NOTE: `FrameBuffer` borrows `frame`, so cache dimensions first.
-                let width = frame.width() as i32;
-                let height = frame.height() as i32;
-                // get raw frame buffer
-                let mut frame_buffer = frame.buffer().unwrap();
-                let raw_frame_buffer = frame_buffer.as_raw_buffer();
-                let frame_data = raw_frame_buffer.to_vec();
-                let _current_time = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .expect("Failed to get current time")
-                    .as_nanos() as u64;
-                let bgr_frame = BGRAFrame {
-                    display_time,
-                    width,
-                    height,
-                    data: frame_data,
-                };
+        };
 
-                // Bounded queue: drop the newest frame when a slow consumer
-                // is behind (prevents unbounded memory growth / OOM).
-                let _ = self.tx.try_send(Frame::Video(VideoFrame::BGRA(bgr_frame)));
-            }
-        }
+        // Get the raw frame buffer, avoiding a second full-frame copy when
+        // the mapped rows carry padding: `as_nopadding_buffer` depads exactly
+        // `w*h*4` bytes into the scratch Vec, so move that Vec into the frame
+        // instead of `to_vec()`-ing it again (one transient full-frame
+        // alloc+memcpy saved per delivered frame). Without padding it just
+        // borrows the mapped texture, so that case still copies out.
+        //
+        // NOTE: this scratch Vec stays per-frame on purpose. The returned
+        // slice borrows it and the Vec itself is moved into the frame, so a
+        // reusable buffer would need a pool that hands one out per frame and
+        // recycles it after the consumer drops the frame. No pool here.
+        let mut nopadding_buf = Vec::new();
+        let frame_data = if cropped_buffer.has_padding() {
+            // The return value just reborrows the scratch Vec, so discard it
+            // and move the Vec into the frame.
+            let _ = cropped_buffer.as_nopadding_buffer(&mut nopadding_buf);
+            debug_assert_eq!(
+                nopadding_buf.len(),
+                (end_x - start_x) as usize * (end_y - start_y) as usize * 4
+            );
+            nopadding_buf
+        } else {
+            cropped_buffer
+                .as_nopadding_buffer(&mut nopadding_buf)
+                .to_vec()
+        };
+
+        let bgr_frame = BGRAFrame {
+            display_time,
+            width: cropped_area.size.width as i32,
+            height: cropped_area.size.height as i32,
+            data: frame_data,
+        };
+
+        // Bounded queue: drop the newest frame when a slow consumer is
+        // behind (prevents unbounded memory growth / OOM).
+        let _ = self.tx.try_send(Frame::Video(VideoFrame::BGRA(bgr_frame)));
         Ok(())
     }
 
@@ -174,22 +164,39 @@ impl GraphicsCaptureApiHandler for Capturer {
 }
 
 impl WCStream {
-    pub fn start_capture(&mut self) {
-        let cc = match &self.settings {
-            Settings::Display(st) => Capturer::start_free_threaded(st.to_owned()).unwrap(),
-            Settings::Window(st) => Capturer::start_free_threaded(st.to_owned()).unwrap(),
+    pub fn start_capture(&mut self) -> Result<(), CapturerBuildError> {
+        // Idempotent like `stop_capture`: starting again would spawn a second
+        // OS capture thread and leak the first `CaptureControl`, i.e. two
+        // producers feeding the same bounded queue.
+        if self.capture_control.is_some() {
+            return Ok(());
+        }
+
+        // `start_free_threaded` boots WinRT + D3D on its own thread and can
+        // fail (item not convertible, WinRT init, message loop). Propagate
+        // it as `CapturerBuildError::Engine` instead of unwrapping: a panic
+        // here kills the caller's process for a recoverable condition.
+        let started = match &self.settings {
+            Settings::Display(st) => Capturer::start_free_threaded(st.to_owned()),
+            Settings::Window(st) => Capturer::start_free_threaded(st.to_owned()),
         };
+        let capture_control =
+            started.map_err(|error| CapturerBuildError::Engine(error.to_string()))?;
 
         if let Some(audio_stream) = &self.audio_stream {
             let _ = audio_stream.ctrl_tx.send(AudioStreamControl::Start);
         }
 
-        self.capture_control = Some(cc)
+        self.capture_control = Some(capture_control);
+        Ok(())
     }
 
     pub fn stop_capture(&mut self) {
-        let capture_control = self.capture_control.take().unwrap();
-        let _ = capture_control.stop();
+        // Must be safe on a never-started stream and on a second call (the
+        // public `Capturer::stop_capture` relies on both), so no `unwrap`.
+        if let Some(capture_control) = self.capture_control.take() {
+            let _ = capture_control.stop();
+        }
 
         if let Some(audio_stream) = &self.audio_stream {
             let _ = audio_stream.ctrl_tx.send(AudioStreamControl::Stop);
@@ -200,15 +207,25 @@ impl WCStream {
 #[derive(Clone, Debug)]
 struct FlagStruct {
     pub tx: FrameSender,
-    pub crop: Option<Area>,
+    /// Always the real crop rect; `get_crop_area` is total (full target rect
+    /// when `Options.crop_area` is `None`), so this needs no `Option`.
+    pub crop: Area,
     /// Producer-side pacing, from `Options.fps` (see `Capturer::min_interval`).
     pub min_interval: Duration,
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum CreateCapturerError {
-    AudioStreamConfig(cpal::Error),
-    BuildAudioStream(cpal::Error),
+    #[error("Failed to get the default audio device configuration: {0}")]
+    AudioStreamConfig(#[source] cpal::Error),
+    #[error("Failed to build the audio input stream: {0}")]
+    BuildAudioStream(#[source] cpal::Error),
+    /// The audio thread exited without reporting whether it built its stream
+    /// (`ready_rx` disconnected). This used to be `panic!("Audio spawn
+    /// panicked")` in `create_capturer`; a dead audio device must degrade to
+    /// an error the caller can handle, not a process abort.
+    #[error("The audio capture thread exited before it finished initialising")]
+    AudioThreadExited,
 }
 
 /// Map `Options.fps` to the OS-side Graphics Capture throttle.
@@ -260,6 +277,18 @@ pub fn create_capturer(
         Duration::ZERO
     };
 
+    // TODO(dirty-regions): `DirtyRegionSettings::Default` reports no dirty
+    // regions, so every delivered frame is treated as full-screen and pays a
+    // full GPU staging copy + CPU depad even when nothing moved.
+    // `DirtyRegionSettings::ReportAndRender` (plus
+    // `GraphicsCaptureApi::is_dirty_region_supported()` at runtime and
+    // `WCFrame::dirty_regions()` in `on_frame_arrived`) would let us crop to
+    // the changed rect and skip unchanged frames entirely: a large GPU read-
+    // back + CPU cost cut on mostly-static screens. `ReportOnly` is the
+    // cheaper half (report, still full-render). Enabling it must be opt-in
+    // via a new `Options` field (e.g. `dirty_region: bool`) — `Options` lives
+    // in `crate::capturer` and is owned by another agent, so the flag cannot
+    // be added from this file.
     let settings = match target {
         Target::Display(display) => Settings::Display(WCSettings::new(
             WCMonitor::from_raw_hmonitor(display.raw_handle as *mut _),
@@ -267,11 +296,12 @@ pub fn create_capturer(
             draw_border,
             SecondaryWindowSettings::Default,
             minimum_update_interval,
+            // Default = every frame is full-screen; see the TODO above.
             DirtyRegionSettings::Default,
             color_format,
             FlagStruct {
                 tx: tx.clone(),
-                crop: Some(get_crop_area(options)),
+                crop: get_crop_area(options),
                 min_interval,
             },
         )),
@@ -281,11 +311,12 @@ pub fn create_capturer(
             draw_border,
             SecondaryWindowSettings::Default,
             minimum_update_interval,
+            // Default = every frame is full-screen; see the TODO above.
             DirtyRegionSettings::Default,
             color_format,
             FlagStruct {
                 tx: tx.clone(),
-                crop: Some(get_crop_area(options)),
+                crop: get_crop_area(options),
                 min_interval,
             },
         )),
@@ -299,8 +330,11 @@ pub fn create_capturer(
 
         match ready_rx.recv() {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => return Err(e),
-            Err(_) => panic!("Audio spawn panicked"),
+            Ok(Err(error)) => return Err(error),
+            // The thread died before reporting (panic or early return).
+            // Previously `panic!("Audio spawn panicked")` on the caller's
+            // thread; report it as an error instead.
+            Err(_) => return Err(CreateCapturerError::AudioThreadExited),
         }
 
         Some(AudioStreamHandle { ctrl_tx })
@@ -393,8 +427,29 @@ enum AudioStreamControl {
     Stop,
 }
 
+/// Payload pushed from the cpal callback to the audio thread: raw input bytes
+/// plus the capture timestamp.
+///
+/// The `cpal::InputCallbackInfo` used to ride along too, but the consumer
+/// discarded it (`_info`) — it was cloned (allocating) on the realtime audio
+/// thread for nothing, and the timestamp is taken separately.
+type AudioSamplePayload = Result<(Vec<u8>, SystemTime), cpal::Error>;
+
+/// Bound on blocks queued between the cpal callback and the audio thread.
+///
+/// The callback must never block, so the channel has to be bounded and
+/// drained with `try_send` (dropping on `Full`): an unbounded channel would
+/// grow without limit if the audio thread ever stalls behind the bounded
+/// frame queue. Sized in callback blocks, not seconds: 8 blocks is ~80ms of
+/// audio for a typical 10ms WASAPI block, well above the consumer's 100ms
+/// poll interval, so in practice only a stalled consumer drops anything.
+const AUDIO_QUEUE_CAP: usize = 8;
+
 fn build_audio_stream(
-    sample_tx: mpsc::Sender<Result<(Vec<u8>, cpal::InputCallbackInfo, SystemTime), cpal::Error>>,
+    // `SyncSender` (bounded), not `Sender`: only `SyncSender::try_send`
+    // exists in std, and it never blocks — exactly what a device callback
+    // needs. `Sender::send` would allocate a queue node per block.
+    sample_tx: mpsc::SyncSender<AudioSamplePayload>,
 ) -> Result<(cpal::Stream, cpal::SupportedStreamConfig), CreateCapturerError> {
     let host = cpal::default_host();
     let output_device =
@@ -413,14 +468,25 @@ fn build_audio_stream(
             supported_config.sample_format(),
             {
                 let sample_tx = sample_tx.clone();
-                move |data, info: &cpal::InputCallbackInfo| {
-                    sample_tx
-                        .send(Ok((data.bytes().to_vec(), info.clone(), SystemTime::now())))
-                        .unwrap();
+                move |data, _info: &cpal::InputCallbackInfo| {
+                    // Realtime-safety: this runs on a cpal/C audio thread, so
+                    // a panic unwinds across the FFI callback boundary and
+                    // aborts the process. `send(...).unwrap()` did exactly
+                    // that whenever the consumer was gone. `try_send` never
+                    // blocks and never panics: on `Full`/`Disconnected` we
+                    // just drop this block.
+                    //
+                    // TODO(rt): `data.bytes().to_vec()` still allocates once
+                    // per callback. A lock-free ring buffer (`rtrb` or
+                    // `ringbuf`) drained by the audio thread is the fix; that
+                    // needs a new dependency, so it is out of scope here.
+                    let _ = sample_tx.try_send(Ok((data.bytes().to_vec(), SystemTime::now())));
                 }
             },
-            move |e| {
-                let _ = sample_tx.send(Err(e));
+            move |error| {
+                // Same rule on the device-error path: never panic in a
+                // callback, drop the error if the audio thread is gone.
+                let _ = sample_tx.try_send(Err(error));
             },
             None,
         )
@@ -435,7 +501,7 @@ fn spawn_audio_stream(
     ctrl_rx: Receiver<AudioStreamControl>,
 ) {
     std::thread::spawn(move || {
-        let (sample_tx, sample_rx) = mpsc::channel();
+        let (sample_tx, sample_rx) = mpsc::sync_channel(AUDIO_QUEUE_CAP);
 
         let res = build_audio_stream(sample_tx);
 
@@ -456,7 +522,13 @@ fn spawn_audio_stream(
 
         match ctrl {
             AudioStreamControl::Start => {
-                stream.play().unwrap();
+                // `play()` fails when the device was removed or claimed
+                // between build and start. Log and keep the control loop
+                // alive so a later `Stop` still works; do not panic inside a
+                // capture-adjacent thread.
+                if let Err(error) = stream.play() {
+                    eprintln!("Failed to start the audio stream: {error}");
+                }
             }
             AudioStreamControl::Stop => {
                 return;
@@ -472,16 +544,18 @@ fn spawn_audio_stream(
                 Err(_) => return,
             };
 
-            let (data, _info, timestamp) = match sample_rx.recv_timeout(Duration::from_millis(100))
-            {
-                Ok(Ok(data)) => data,
+            let (data, timestamp) = match sample_rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(Ok(payload)) => payload,
+                Ok(Err(error)) => {
+                    // A device-level error ends this stream (as before), but
+                    // log it instead of dropping it silently.
+                    eprintln!("Audio stream error: {error}");
+                    return;
+                }
                 Err(RecvTimeoutError::Timeout) => {
                     continue;
                 }
-                _ => {
-                    // let _ = tx.send(Err(e));
-                    return;
-                }
+                Err(RecvTimeoutError::Disconnected) => return,
             };
 
             let sample_count =

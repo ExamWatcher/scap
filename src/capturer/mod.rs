@@ -1,6 +1,9 @@
 pub mod engine;
 
-use std::{error::Error, sync::mpsc};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
 
 use engine::ChannelItem;
 
@@ -23,8 +26,18 @@ pub use engine::get_output_frame_size;
 /// second absorbs a single late take. Down from 4: the Windows engine paces
 /// itself to `Options.fps`, so slots three and four only ever held frames a
 /// 1 Hz consumer had already decided not to look at.
+///
+/// Audio shares this queue: when `Options.captures_audio` is on, `Frame::Audio`
+/// items compete with video for the same two slots, so the drop-newest policy
+/// and the memory bound above apply to a video+audio stream combined.
 pub(crate) const FRAME_QUEUE_CAP: usize = 2;
 
+/// Requested output resolution. Every variant except `Captured` asks the engine
+/// to fit the captured image into the given height (width follows the source
+/// aspect ratio); `Captured` keeps the native size.
+///
+/// Note that the Linux engine ignores this entirely (see
+/// [`Options::output_resolution`]).
 #[derive(Debug, Clone, Copy, Default)]
 pub enum Resolution {
     _480p,
@@ -39,6 +52,13 @@ pub enum Resolution {
 }
 
 impl Resolution {
+    /// Panics on `Resolution::Captured`: that variant has no numeric target, and
+    /// callers are expected to match on it instead (which every engine does).
+    ///
+    /// Only the macOS and Windows engines need the arithmetic (Linux ignores
+    /// `output_resolution`), hence the cfg: it keeps the Linux build free of a
+    /// dead-code warning without weakening either implementation.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn value(&self, aspect_ratio: f32) -> [u32; 2] {
         match *self {
             Resolution::_480p => [640, (640_f32 / aspect_ratio).floor() as u32],
@@ -71,56 +91,106 @@ pub struct Area {
     pub size: Size,
 }
 
-/// Options passed to the screen capturer
+/// Options passed to the screen capturer.
 #[derive(Debug, Default, Clone)]
 pub struct Options {
+    /// Target frame rate.
+    ///
+    /// `0` means "unthrottled / OS default": every engine guards `fps == 0`
+    /// instead of dividing by it. Windows leaves Graphics Capture's
+    /// `MinUpdateInterval` at the OS default and macOS does not set a stream
+    /// `minimum_frame_interval`, so the OS decides the frame rate. Linux
+    /// advertises it to PipeWire as `VideoMaxFramerate` (clamped to at least
+    /// `1`, since `0/1` is not a valid fraction) and the compositor still
+    /// decides how often it actually delivers.
     pub fps: u32,
     pub show_cursor: bool,
     pub show_highlight: bool,
     pub target: Option<Target>,
+    /// Region of the target to capture, in target coordinates.
+    ///
+    /// Ignored by the Linux engine: the portal/PipeWire session is created for a
+    /// whole target and cannot be told to crop, so crop the delivered frames
+    /// yourself there.
     pub crop_area: Option<Area>,
     pub output_type: FrameType,
+    /// Requested output resolution (a downscale cap, never an upscale).
+    ///
+    /// Ignored by the Linux engine, which delivers the source buffers exactly as
+    /// the portal negotiates them.
     pub output_resolution: Resolution,
-    // excluded targets will only work on macOS
+    /// Targets whose content must be excluded from the capture (e.g. your own
+    /// overlay windows).
+    ///
+    /// macOS only: it maps onto the ScreenCaptureKit content filter. Ignored by
+    /// the Windows and Linux engines.
     pub excluded_targets: Option<Vec<Target>>,
-    /// Only implemented for Windows and macOS currently
+    /// Capture system audio alongside the video frames.
+    ///
+    /// Implemented for Windows (WASAPI loopback via cpal) and macOS
+    /// (ScreenCaptureKit audio output). Ignored on Linux; audio frames arrive on
+    /// the same queue as video either way.
     pub captures_audio: bool,
+    /// Declared but NOT implemented on any platform.
+    ///
+    /// No engine currently subtracts this process' own audio from the captured
+    /// mix, so setting this has no effect: if `captures_audio` is on, audio
+    /// produced by this process is captured like any other system audio.
     pub exclude_current_process_audio: bool,
 }
 
-/// Screen capturer class
+/// Screen capturer class.
+///
+/// Teardown is safe in any order and any number of times: `stop_capture` is
+/// idempotent, and dropping a still-running `Capturer` stops the capture so no
+/// OS capture thread / stream is leaked.
 pub struct Capturer {
     engine: engine::Engine,
-    rx: mpsc::Receiver<ChannelItem>,
+    rx: FrameReceiver,
+    /// `true` between a successful [`Capturer::start_capture`] and the matching
+    /// stop (explicit or via `Drop`). Two uses:
+    /// - idempotent lifecycle: start twice must not spawn a second OS stream,
+    ///   stop twice must be a no-op;
+    /// - it is the only way to tell that capture ended: the engines keep
+    ///   `FrameSender` clones alive inside OS callbacks, so the channel never
+    ///   disconnects after a stop and a blocking `recv()` would hang forever.
+    running: AtomicBool,
 }
 
 /// Sender half of the frame queue. Bounded (see `FRAME_QUEUE_CAP`): producers
 /// must use non-blocking `try_send` and drop on `Full` so a slow consumer
-/// can never OOM the process, on any OS.
+/// can never OOM the process, on any OS. Audio items travel through this same
+/// queue, so video and audio share the bound and the drop policy.
+#[cfg(not(feature = "hotpath"))]
 pub(crate) type FrameSender = mpsc::SyncSender<ChannelItem>;
 
-#[derive(Debug)]
+/// With the `hotpath` feature the queue endpoints are hotpath's instrumented
+/// wrappers. They expose the same methods and the same `std` error types
+/// (`TrySendError`, `RecvError`, ...), so no engine changes: the profiling
+/// report additionally gains throughput, max queue depth and send->receive
+/// latency for [`FRAME_QUEUE_CAP`], which is the one number that says whether
+/// the 2-slot bound is right.
+#[cfg(feature = "hotpath")]
+pub(crate) type FrameSender = hotpath::wrap::std::sync::mpsc::SyncSender<ChannelItem>;
+
+#[cfg(not(feature = "hotpath"))]
+pub(crate) type FrameReceiver = mpsc::Receiver<ChannelItem>;
+
+#[cfg(feature = "hotpath")]
+pub(crate) type FrameReceiver = hotpath::wrap::std::sync::mpsc::Receiver<ChannelItem>;
+
+/// Failure to create or start a capture engine. Checked semantically by
+/// callers, so the variants (and the `Engine(String)` payload the per-OS engines
+/// construct) are part of the public contract.
+#[derive(Debug, thiserror::Error)]
 pub enum CapturerBuildError {
+    #[error("Screen capturing is not supported")]
     NotSupported,
+    #[error("Permission to capture the screen is not granted")]
     PermissionNotGranted,
+    #[error("Capture engine error: {0}")]
     Engine(String),
 }
-
-impl std::fmt::Display for CapturerBuildError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            CapturerBuildError::NotSupported => write!(f, "Screen capturing is not supported"),
-            CapturerBuildError::PermissionNotGranted => {
-                write!(f, "Permission to capture the screen is not granted")
-            }
-            CapturerBuildError::Engine(error) => {
-                write!(f, "Capture engine error: {error}")
-            }
-        }
-    }
-}
-
-impl Error for CapturerBuildError {}
 
 impl Capturer {
     /// Build a new [Capturer] instance with the provided options.
@@ -130,34 +200,108 @@ impl Capturer {
     /// allow prompt ("bypass the privacy picker" authorisation); failing fast on
     /// a preflight check would prevent that prompt from ever appearing. A denial
     /// surfaces as an error from engine creation or `start_capture` instead.
+    ///
+    /// # Panics
+    ///
+    /// Not fully panic-free yet: the macOS engine currently `unwrap`s
+    /// `SCStream::add_stream_output` while creating the stream, so an OS-level
+    /// stream setup failure panics instead of returning `CapturerBuildError`.
+    /// That engine path lives in `engine/mac` and is being converted; the Windows
+    /// path is already fallible.
     pub fn build(options: Options) -> Result<Capturer, CapturerBuildError> {
         if !is_supported() {
             return Err(CapturerBuildError::NotSupported);
         }
 
+        // `capacity` must repeat `FRAME_QUEUE_CAP`: std exposes no capacity
+        // accessor, and hotpath rebuilds the channel from this argument.
+        #[cfg(not(feature = "hotpath"))]
         let (tx, rx) = mpsc::sync_channel(FRAME_QUEUE_CAP);
+        #[cfg(feature = "hotpath")]
+        let (tx, rx) = hotpath::channel!(
+            mpsc::sync_channel::<ChannelItem>(FRAME_QUEUE_CAP),
+            capacity = FRAME_QUEUE_CAP,
+            label = "scap frame queue"
+        );
         let engine = engine::Engine::new(&options, tx)?;
 
-        Ok(Capturer { engine, rx })
+        Ok(Capturer {
+            engine,
+            rx,
+            running: AtomicBool::new(false),
+        })
     }
 
-    // TODO
-    // Prevent starting capture if already started
     /// Start capturing the frames.
+    ///
+    /// Calling this on an already running capturer is a no-op that returns
+    /// `Ok(())`: a second start would put a second OS stream on top of the first
+    /// (two producers into one queue, double the CPU/memory) and there is no way
+    /// to stop just one of them. Errors leave the capturer stopped, so a later
+    /// `stop_capture` stays a harmless no-op.
+    ///
+    /// # Errors
     ///
     /// Returns an error if the operating system refuses the capture (e.g. the
     /// user denied the permission prompt) instead of panicking.
     pub fn start_capture(&mut self) -> Result<(), CapturerBuildError> {
-        self.engine.start()
+        if self.running.load(Ordering::Acquire) {
+            return Ok(());
+        }
+
+        // Only latch `running` after the engine really started: a failure here
+        // must not make `stop_capture`/`Drop` think there is something to stop,
+        // and must not make `get_next_frame` block waiting for frames that will
+        // never be produced.
+        self.engine.start()?;
+        self.running.store(true, Ordering::Release);
+        Ok(())
     }
 
-    /// Stop the capturer
+    /// Stop the capturer.
+    ///
+    /// Idempotent: a second call, or a call after a failed `start_capture`, is a
+    /// no-op. Sibling teardown paths call this unconditionally, and the engines'
+    /// own `stop` implementations are (being made) no-op-safe as well, so the
+    /// latch here is about avoiding double stops, not about correctness of the
+    /// OS call.
+    ///
+    /// # Panics
+    ///
+    /// The façade no longer panics on the macOS path, but the Linux engine still
+    /// `expect`s its capture-thread join, so a capture thread that already
+    /// panicked surfaces as a panic here. `Drop` wraps this in `catch_unwind` so
+    /// teardown still completes in that case.
     pub fn stop_capture(&mut self) {
+        // `swap` (not `load` + `store`): the flag is cleared before the engine
+        // call so a re-entrant/duplicate stop never reaches the engine twice.
+        if !self.running.swap(false, Ordering::AcqRel) {
+            return;
+        }
+
         self.engine.stop();
     }
 
-    /// Get the next captured frame
+    /// Get the next captured frame.
+    ///
+    /// Blocks until a frame is available. Channel items the engine cannot turn
+    /// into a frame (e.g. a macOS sample buffer with an unsupported format) are
+    /// skipped, so this keeps looping until it has a `Frame`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(RecvError)` when the capturer is not running (never started,
+    /// already stopped, or start failed) instead of blocking forever: the engines
+    /// keep `FrameSender` clones alive inside OS callbacks, so the channel never
+    /// disconnects after `stop_capture` and a plain `recv()` would hang the
+    /// caller. Use [`Capturer::try_next_frame`] if you want to drain frames that
+    /// were queued before the stop.
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub fn get_next_frame(&self) -> Result<Frame, mpsc::RecvError> {
+        if !self.running.load(Ordering::Acquire) {
+            return Err(mpsc::RecvError);
+        }
+
         loop {
             let res = self.rx.recv()?;
 
@@ -172,6 +316,15 @@ impl Capturer {
     /// producer has disconnected (same disconnect semantics as `get_next_frame`).
     ///
     /// Cross-platform: works on Windows, macOS and Linux.
+    ///
+    /// Deliberately *not* gated on `running` (unlike `get_next_frame`): this call
+    /// cannot block, so the hang it guards against is impossible here, and after
+    /// `stop_capture` the queue can still hold frames the consumer has not taken.
+    /// Returning `Err(RecvError)` there would silently discard them and would
+    /// also break the `Ok(None) == queue empty` contract (both conditions would
+    /// be reachable for the same empty queue). Callers that need to distinguish
+    /// "stopped" from "empty" should track their own state.
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub fn try_next_frame(&self) -> Result<Option<Frame>, mpsc::RecvError> {
         loop {
             match self.rx.try_recv() {
@@ -192,6 +345,10 @@ impl Capturer {
     /// stale ones — memory stays flat no matter how slow you poll. Skips
     /// audio frames (call `try_next_frame` directly if you need audio).
     /// Returns `Ok(None)` when no video frame is queued.
+    ///
+    /// Like `try_next_frame` it is not gated on `running`, so it still drains the
+    /// backlog after a stop.
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub fn try_latest_video_frame(&self) -> Result<Option<Frame>, mpsc::RecvError> {
         let mut latest: Option<Frame> = None;
         loop {
@@ -203,16 +360,50 @@ impl Capturer {
         }
     }
 
-    /// Get the dimensions the frames will be captured in
-    pub fn get_output_frame_size(&mut self) -> [u32; 2] {
+    /// Get the dimensions the frames will be captured in.
+    ///
+    /// `&self`: it derives the answer from `Options` alone, nothing is mutated.
+    /// Returns `[0, 0]` on Linux, where the portal decides the buffer size.
+    pub fn get_output_frame_size(&self) -> [u32; 2] {
         self.engine.get_output_frame_size()
     }
 
+    /// Raw (pre-decoding) access to the capture channel.
+    ///
+    /// macOS only: the accessors themselves live in
+    /// `engine/mac/pixel_buffer.rs` and hand back `CMSampleBuffer`s. On other
+    /// platforms this used to return a struct that did nothing and whose field
+    /// was never read, so the API is compiled out there rather than pretending
+    /// to work.
+    #[cfg(target_os = "macos")]
     pub fn raw(&self) -> RawCapturer<'_> {
         RawCapturer { capturer: self }
     }
 }
 
+impl Drop for Capturer {
+    fn drop(&mut self) {
+        // A dropped capturer must not leak an OS capture thread / stream: the
+        // engine owns the OS-side objects, and the queue keeps back-pressuring
+        // producers even after the receiver is gone.
+        if !self.running.load(Ordering::Acquire) {
+            return;
+        }
+
+        // Swallow a panic from the engine's stop: `drop` can run while the
+        // thread is already unwinding, and a panic escaping `drop` during an
+        // unwind aborts the whole process. A half-torn-down capture is strictly
+        // better than a crash in a library's destructor.
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.stop_capture();
+        }));
+        if stopped.is_err() {
+            eprintln!("scap: capture stop panicked during drop; continuing teardown");
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
 pub struct RawCapturer<'a> {
     capturer: &'a Capturer,
 }

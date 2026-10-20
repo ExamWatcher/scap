@@ -17,7 +17,17 @@ categories = ["graphics", "multimedia", "multimedia::video"]
 
 [dependencies]
 thiserror = "2.0.21"
-sysinfo = "0.36.1"
+# In-app profiler. Optional and feature-gated below: with the `hotpath`
+# feature off this crate is never compiled, so library consumers pay nothing.
+hotpath = { version = "0.28.6", optional = true }
+
+[features]
+default = []
+# `cargo run --release --features hotpath` instruments `src/main.rs` and
+# `examples/profile_frames.rs` and prints a per-function report on exit.
+hotpath = ["dep:hotpath", "hotpath/hotpath"]
+hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc"]
+hotpath-cpu = ["hotpath", "hotpath/hotpath-cpu"]
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-capture = "2.0.1"
@@ -41,4 +51,3 @@ cidre = { version = "0.9.2", default-features = false, features = [
 [target.'cfg(target_os = "linux")'.dependencies]
 pipewire = "0.10.1"
 dbus = "0.9.12"
-rand = "0.10.3"

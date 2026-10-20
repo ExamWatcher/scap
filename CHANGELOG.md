@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added a CI pipeline that runs formatting, clippy, nextest and doc tests on Linux, Windows and macOS, plus an MSRV check and a dependency audit.
+- Added `examples/profile_frames.rs`, a display-free harness that measures the per-frame conversion and crop helpers (ms/frame and GB/s) with no capture permission, portal prompt or display attached.
+- Added optional [`hotpath`](https://hotpath.rs) profiling behind a `hotpath` feature: `#[hotpath::measure]` on the per-frame entry points of all three engines and on the bounded frame queue, plus `hotpath-alloc`/`hotpath-cpu` sub-features. `cargo run --release --example profile_frames --features hotpath,hotpath-alloc` prints a per-function timing, allocation and thread report. With the feature off the dependency is not compiled at all.
+- Added a CI job that compiles every target with the profiling feature enabled and runs the unprofiled harness, so the profiling path cannot rot silently.
+
+### Changed
+
+- Bumped the crate edition to 2024.
+- Changed the macOS-only `block_on` path to depend on `futures-executor` instead of the full `futures` facade.
+- Replaced the macOS version probe in `is_supported()` with `sw_vers`, dropping the `sysinfo` dependency.
+- Dropped `rand`: the portal handle tokens are now `scap_{pid}_{counter}` instead of a random 16-bit value.
+- Made `hotpath` an optional dependency, so default builds keep the previous dependency graph.
+
+### Performance
+
+- Rewrote the color-conversion and crop helpers as single-pass, row-wise `copy_from_slice`/vectorisable loops.
+- Negotiated PipeWire frames as BGRA and converted them off the PipeWire main loop.
+- Preallocated macOS frame extraction and collapsed three full-frame copies into one.
+- Cached the macOS mach timebase instead of querying it per frame.
+- Dropped a discarded per-frame clock syscall on Windows.
+
+### Fixed
+
+- Read the macOS YUV chrominance plane from plane 0, which duplicated luminance.
+- Made `stop_capture`/`stop` no-ops instead of panics when called twice or after a failed start.
+- Stopped capture when a `Capturer` is dropped.
+- Removed the `unwrap` from the Windows audio callback that could panic inside the realtime callback.
+- Prevented the portal handle token from colliding.
+- Returned an error for unexpected portal response codes instead of hitting `unreachable!()`.
+- Compared macOS version numbers numerically in `is_supported()` instead of lexicographically.
+
 ## [0.0.8](https://github.com/CapSoftware/scap/compare/v0.0.7...v0.0.8) - 2024-12-10
 
 ### Other

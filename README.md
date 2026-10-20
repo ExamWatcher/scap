@@ -16,10 +16,40 @@ A Rust library for high-quality screen capture that leverages native OS APIs for
 
 ## Features
 
-1. Cross-platform across Windows, Mac and Linux!
+1. Cross-platform across Windows, Mac and Linux — see [Platform support](#platform-support) for the per-OS gaps.
 2. Checks for support and recording permissions.
-3. Query list of captureable targets (displays and windows).
-4. Exclude certain targets from being captured.
+3. Queries the list of capturable targets (displays and windows) on macOS and Windows.
+4. Excludes targets from being captured on macOS.
+5. Bounded frame queue that drops the newest frame under backpressure (see [Performance](#performance)).
+
+## Platform support
+
+| Feature | Windows | macOS | Linux |
+| --- | --- | --- | --- |
+| Display capture | ✅ | ✅ | ✅ (via the XDG desktop portal) |
+| Window capture | ✅ | ✅ | ❌ |
+| `get_all_targets()` | ✅ displays and windows | ✅ displays and windows | ❌ always returns an empty `Vec` |
+| `excluded_targets` | ❌ not implemented (enumeration works, exclusion is ignored) | ✅ window targets only; display entries are ignored | ❌ nothing to exclude |
+| `output_resolution` | ✅ | ✅ | ❌ not honoured |
+| `crop_area` | ✅ | ✅ | ❌ not honoured |
+| `captures_audio` | ✅ | ✅ | ❌ not implemented |
+| `exclude_current_process_audio` | ❌ declared, not implemented | ❌ declared, not implemented | ❌ declared, not implemented |
+
+Linux specifics:
+
+1. The first `Capturer::build` opens the xdg-desktop-portal screen picker. A cancelled or denied picker is returned as an `Err`, not a panic.
+2. Only one capturer can run per process — the portal session is global.
+3. Frames are delivered as BGRA, regardless of `output_type`.
+4. Window targets, `crop_area`, `output_resolution` and `excluded_targets` are accepted but not honoured yet.
+
+Windows dirty-region capture is not enabled yet.
+
+## Performance
+
+1. Every engine pushes into a small fixed-size queue and drops the newest frame when it is full, so a consumer slower than the frame rate cannot grow memory without limit (worst case is a couple of frames, ~17 MB at 1080p BGRA).
+2. Slow consumers should call `try_latest_video_frame()`, which drains the queue and returns only the newest video frame instead of working through a backlog.
+3. Frames are normalised to BGRA inside each platform's capture path, and the work is done off the OS callback thread where the platform allows it.
+4. `Options.fps == 0` means "unthrottled / OS default" on all three engines.
 
 ## Contributing
 
@@ -36,15 +66,15 @@ If you want to contribute code, here's a quick primer:
 
 ```rust
 use scap::{
-    capturer::{Point, Area, Size, Capturer, Options},
-    frame::Frame,
+    capturer::{Area, Capturer, Options, Point, Resolution, Size},
+    frame::{Frame, FrameType, VideoFrame},
 };
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Check if the platform is supported
     if !scap::is_supported() {
         println!("❌ Platform not supported");
-        return;
+        return Ok(());
     }
 
     // Check if we have permission to capture screen
@@ -53,11 +83,14 @@ fn main() {
         println!("❌ Permission not granted. Requesting permission...");
         if !scap::request_permission() {
             println!("❌ Permission denied");
-            return;
+            return Ok(());
         }
     }
 
-    // Get recording targets
+    // Get recording targets.
+    // macOS and Windows only: Linux has no enumeration and returns an empty
+    // `Vec` here (the display is chosen in the portal picker at build time),
+    // and macOS returns nothing until screen recording has been granted.
     let targets = scap::get_all_targets();
     println!("Targets: {:?}", targets);
 
@@ -66,13 +99,16 @@ fn main() {
 
     // Create Options
     let options = Options {
-        fps: 60,
+        fps: 60,      // 0 means "unthrottled / OS default" on every engine
         target: None, // None captures the primary display
         show_cursor: true,
         show_highlight: true,
+        // macOS only, and only window targets are matched today
         excluded_targets: None,
-        output_type: scap::frame::FrameType::BGRAFrame,
-        output_resolution: scap::capturer::Resolution::_720p,
+        output_type: FrameType::BGRAFrame,
+        // Accepted but not honoured on Linux yet
+        output_resolution: Resolution::_720p,
+        // Accepted but not honoured on Linux yet
         crop_area: Some(Area {
             origin: Point { x: 0.0, y: 0.0 },
             size: Size {
@@ -80,20 +116,38 @@ fn main() {
                 height: 1000.0,
             },
         }),
+        captures_audio: false,
+        // Declared but not implemented: nothing is excluded today
+        exclude_current_process_audio: false,
         ..Default::default()
     };
 
-    // Create Capturer
-    let mut capturer = Capturer::build(options).unwrap();
+    // Create Capturer.
+    // On Linux this is what opens the xdg-desktop-portal screen picker; a
+    // cancelled picker comes back as an `Err`.
+    let mut capturer = Capturer::build(options)?;
 
-    // Start Capture
-    capturer.start_capture();
+    // Start Capture. A denied permission is reported here as an `Err`, not a
+    // panic.
+    capturer.start_capture()?;
 
-    let mut input = String::new();
-    std::io::stdin().read_line(&mut input).unwrap();
+    // Frames arrive on a bounded queue: consume them as fast as you can, or
+    // use `capturer.try_latest_video_frame()` to always take the newest one.
+    for _ in 0..10 {
+        match capturer.get_next_frame()? {
+            Frame::Video(VideoFrame::BGRA(frame)) => {
+                println!("BGRA frame {}x{}", frame.width, frame.height);
+            }
+            Frame::Video(_) => println!("Non-BGRA frame"),
+            Frame::Audio(_) => continue,
+        }
+    }
 
-    // Stop Capture
+    // Stop Capture. Stopping twice is a no-op, and dropping the capturer also
+    // stops capture.
     capturer.stop_capture();
+
+    Ok(())
 }
 ```
 

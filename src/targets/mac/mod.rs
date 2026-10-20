@@ -33,15 +33,30 @@ fn get_display_name(display_id: cg::DirectDisplayId) -> String {
         for i in 0..count {
             let screen: id = msg_send![screens, objectAtIndex: i];
             let device_description: id = msg_send![screen, deviceDescription];
-            let display_id_number: id = msg_send![device_description, objectForKey: NSString::alloc(nil).init_str("NSScreenNumber")];
+
+            // `alloc` + `init_str` return a +1 owned NSString. Building it inside
+            // the loop leaked one string per screen per call, so it is released
+            // right after the lookup (no autorelease pool is involved, so the
+            // retain/release counts balance exactly). Caching it in a `OnceLock`
+            // would be the other option, but a raw `id` is not `Send` and would
+            // need the very `unsafe impl Send` we just deleted.
+            let key: id = NSString::alloc(nil).init_str("NSScreenNumber");
+            let display_id_number: id = msg_send![device_description, objectForKey: key];
             let display_id_number: u32 = msg_send![display_id_number, unsignedIntValue];
+            msg_send![key, release];
 
             if display_id_number == display_id.0 {
                 let localized_name: id = msg_send![screen, localizedName];
                 let name: *const i8 = msg_send![localized_name, UTF8String];
-                return std::ffi::CStr::from_ptr(name)
-                    .to_string_lossy()
-                    .into_owned();
+                // `localizedName` may be nil and `UTF8String` is nullable, so a
+                // null pointer must never reach `CStr::from_ptr` (that is UB, not
+                // a panic we would notice). Fall back to the documented label.
+                if !name.is_null() {
+                    return std::ffi::CStr::from_ptr(name)
+                        .to_string_lossy()
+                        .into_owned();
+                }
+                return format!("Unknown Display {}", display_id.0);
             }
         }
 
@@ -49,6 +64,11 @@ fn get_display_name(display_id: cg::DirectDisplayId) -> String {
     }
 }
 
+/// Enumerates displays then windows.
+///
+/// Never panics: no permission yet, or a stale entry, is an ordinary state for a
+/// picker — the capture attempt (not the enumeration) is what summons the
+/// system's allow prompt.
 pub fn get_all_targets() -> Vec<Target> {
     let mut targets: Vec<Target> = Vec::new();
 
@@ -65,6 +85,8 @@ pub fn get_all_targets() -> Vec<Target> {
     for display in content.displays().iter() {
         let id = display.display_id();
 
+        // Falls back to "Unknown Display <id>" instead of panicking when the
+        // NSScreen->display mapping or the localized name is unavailable.
         let title = get_display_name(id);
 
         let target = Target::Display(super::Display {
@@ -84,6 +106,9 @@ pub fn get_all_targets() -> Vec<Target> {
             // on intel chips we can have Some but also a null pointer for some reason
             .filter(|v| !unsafe { v.utf8_chars_ar().is_null() });
 
+        // Untitled windows stay in the list (unlike Windows, where an empty title
+        // means the picker cannot label the entry at all): dismissing one on the
+        // strength of a missing title would drop capturable surfaces.
         let target = Target::Window(super::Window {
             id,
             title: title.map(|v| v.to_string()).unwrap_or_default(),
@@ -95,6 +120,10 @@ pub fn get_all_targets() -> Vec<Target> {
     targets
 }
 
+/// Returns the main display, with an "unknown" title if its name can't be read.
+///
+/// `cg::direct_display::Id::main()` always yields an id (it is a plain C call),
+/// and [`get_display_name`] has a fallback, so there is no panic path here.
 pub fn get_main_display() -> Display {
     let id = cg::direct_display::Id::main();
     let title = get_display_name(id);
@@ -106,6 +135,10 @@ pub fn get_main_display() -> Display {
     }
 }
 
+/// Physical-pixels-per-point scale for `target`.
+///
+/// Falls back to 1.0 (no upscaling — the safe direction for the encoder) whenever
+/// ScreenCaptureKit, the window's display or its current mode can't be read.
 pub fn get_scale_factor(target: &Target) -> f64 {
     match target {
         Target::Window(window) => {
@@ -137,7 +170,12 @@ pub fn get_scale_factor(target: &Target) -> f64 {
                     {
                         // Found the display containing the window's center
                         if let Some(mode) = display_id.display_mode() {
-                            return (mode.pixel_width() as f64) / mode.width() as f64;
+                            // Guard the point width: a 0 there would divide to
+                            // inf/NaN and poison every later output size.
+                            if mode.width() == 0 {
+                                return 1.0;
+                            }
+                            return (mode.pixel_width() as f64) / (mode.width() as f64);
                         }
                     }
                 }
@@ -147,12 +185,23 @@ pub fn get_scale_factor(target: &Target) -> f64 {
             1.0
         }
         Target::Display(display) => {
-            let mode = display.raw_handle.display_mode().unwrap();
-            (mode.pixel_width() / mode.width()) as f64
+            // `display_mode()` is None while the display sleeps or is
+            // reconfigured (display hot-plug, resolution change mid-session).
+            let Some(mode) = display.raw_handle.display_mode() else {
+                return 1.0;
+            };
+            if mode.width() == 0 {
+                return 1.0;
+            }
+            // Divide as f64: the previous integer division truncated 1.5x/2x
+            // HiDPI ratios to 1.
+            (mode.pixel_width() as f64) / (mode.width() as f64)
         }
     }
 }
 
+/// Physical pixel size of `target`, or `(0, 0)` when ScreenCaptureKit reports no
+/// current display mode (nothing measurable; callers guard on `0`).
 pub fn get_target_dimensions(target: &Target) -> (u64, u64) {
     match target {
         Target::Window(window) => {
@@ -171,11 +220,15 @@ pub fn get_target_dimensions(target: &Target) -> (u64, u64) {
                 return (w_px, h_px);
             }
             // Fallback to default dimensions if window not found
+            // (kept from the original code: a zero-width stream config is rejected
+            // by ScreenCaptureKit, so a made-up size fails later and cleaner).
             (800, 600)
         }
-        Target::Display(display) => {
-            let mode = display.raw_handle.display_mode().unwrap();
-            (mode.width(), mode.height())
-        }
+        Target::Display(display) => match display.raw_handle.display_mode() {
+            Some(mode) => (mode.width(), mode.height()),
+            // Unreadable mode: report "no size" rather than panicking, matching
+            // the Windows side.
+            None => (0, 0),
+        },
     }
 }
