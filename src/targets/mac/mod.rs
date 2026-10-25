@@ -43,7 +43,7 @@ fn get_display_name(display_id: cg::DirectDisplayId) -> String {
             let key: id = NSString::alloc(nil).init_str("NSScreenNumber");
             let display_id_number: id = msg_send![device_description, objectForKey: key];
             let display_id_number: u32 = msg_send![display_id_number, unsignedIntValue];
-            msg_send![key, release];
+            let _: () = msg_send![key, release];
 
             if display_id_number == display_id.0 {
                 let localized_name: id = msg_send![screen, localizedName];
