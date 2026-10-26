@@ -53,8 +53,6 @@ pub fn get_main_display() -> Display {
 /// logical size from `get_target_dimensions`. Falls back to 1.0 when either
 /// is unreadable — same safe direction as the old `BASE_DPI` fallback.
 pub fn get_scale_factor(target: &Target) -> f64 {
-    const BASE_DPI: u32 = 96;
-
     match target {
         Target::Window(_) => {
             // Per-window DPI needs the OS handle; the capture path only uses
@@ -70,7 +68,7 @@ pub fn get_scale_factor(target: &Target) -> f64 {
             if w > 0 && h > 0 && phys_w > 0 && phys_h > 0 {
                 ((phys_w as f64 / w as f64) + (phys_h as f64 / h as f64)) / 2.0
             } else {
-                BASE_DPI as f64 / BASE_DPI as f64
+                1.0
             }
         }
     }
@@ -82,7 +80,10 @@ pub fn get_target_dimensions(target: &Target) -> (u64, u64) {
             let win = Window::from_raw_hwnd(window.raw_handle as *mut _);
             // `windows-capture` Window exposes width/height via the inner
             // monitor geometry; fall back to 0 when unreadable.
-            (win.width().unwrap_or(0) as u64, win.height().unwrap_or(0) as u64)
+            (
+                win.width().unwrap_or(0) as u64,
+                win.height().unwrap_or(0) as u64,
+            )
         }
         Target::Display(display) => {
             let monitor = Monitor::from_raw_hmonitor(display.raw_handle as *mut _);

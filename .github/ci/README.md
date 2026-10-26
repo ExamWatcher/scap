@@ -69,13 +69,16 @@ PAT for ExamWatcher/api with Contents read-only. The ordinary GITHUB_TOKEN canno
 read a different private repository. Store the PAT as a repository secret or an
 organization secret restricted to the consuming repository. Do not commit it.
 The native helper is process-local and never modifies the Mac user's Git config
-or stores credentials in Git URLs. Desktop needs its existing TEST secret (or
-CI_REPO_TOKEN) with access to all of its private Git dependencies.
+or stores credentials in Git URLs. It resets inherited keychain/gh helpers before
+adding the CI token, preventing personal credentials from taking precedence.
+Desktop needs its existing TEST secret (or CI_REPO_TOKEN) with access to all of
+its private Git dependencies. Processor/desktop Mac jobs verify API Contents
+access before Rust/frontend setup so invalid tokens fail quickly and clearly.
 
 Every Mac job uses private RUSTUP_HOME/CARGO_HOME directories under RUNNER_TEMP,
 scoped to its runner agent, repository, job role and target. Each runner agent
-executes one job at a time; paths stay stable across runs for Cargo cache reuse. Rustup never updates the login user's ~/.rustup
-or edits shell profiles. This prevents concurrent repository runners sharing a
+executes one job at a time; paths stay stable across runs for Cargo cache reuse.
+Rustup never updates the login user's ~/.rustup or edits shell profiles. This prevents concurrent repository runners sharing a
 macOS account from corrupting one another's Rust components. A separate v4 cache
 restores private rustup/toolchains by target and stable-release date, following
 stable automatically without re-uploading identical toolchains every commit.

@@ -3,9 +3,9 @@ use crate::{
     frame::{AudioFormat, AudioFrame, BGRAFrame, Frame, FrameType, VideoFrame},
     targets::{self, Target},
 };
-use std::time::Instant;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::time::Instant;
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{cmp, time::Duration};
 use windows_capture::{
@@ -157,6 +157,7 @@ struct FlagStruct {
 }
 
 #[derive(Debug)]
+#[allow(dead_code)]
 pub enum CreateCapturerError {
     AudioStreamConfig(cpal::Error),
     BuildAudioStream(cpal::Error),
@@ -192,10 +193,11 @@ pub fn create_capturer(
     };
 
     let draw_border = if GraphicsCaptureApi::is_border_settings_supported().unwrap_or(false) {
-        options
-            .show_highlight
-            .then_some(DrawBorderSettings::WithBorder)
-            .unwrap_or(DrawBorderSettings::WithoutBorder)
+        if options.show_highlight {
+            DrawBorderSettings::WithBorder
+        } else {
+            DrawBorderSettings::WithoutBorder
+        }
     } else {
         DrawBorderSettings::Default
     };
@@ -333,6 +335,7 @@ enum AudioStreamControl {
     Stop,
 }
 
+#[allow(clippy::type_complexity)]
 fn build_audio_stream(
     sample_tx: mpsc::Sender<Result<(Vec<u8>, cpal::InputCallbackInfo, SystemTime), cpal::Error>>,
 ) -> Result<(cpal::Stream, cpal::SupportedStreamConfig), CreateCapturerError> {
@@ -345,7 +348,7 @@ fn build_audio_stream(
     let supported_config = output_device
         .default_output_config()
         .map_err(CreateCapturerError::AudioStreamConfig)?;
-    let config = supported_config.clone().into();
+    let config = supported_config.into();
 
     let stream = output_device
         .build_input_stream_raw(
@@ -355,7 +358,7 @@ fn build_audio_stream(
                 let sample_tx = sample_tx.clone();
                 move |data, info: &cpal::InputCallbackInfo| {
                     sample_tx
-                        .send(Ok((data.bytes().to_vec(), info.clone(), SystemTime::now())))
+                        .send(Ok((data.bytes().to_vec(), *info, SystemTime::now())))
                         .unwrap();
                 }
             },
@@ -436,7 +439,7 @@ fn spawn_audio_stream(
                 timestamp,
             );
 
-            if let Err(_) = tx.send(Frame::Audio(frame)) {
+            if tx.send(Frame::Audio(frame)).is_err() {
                 return;
             };
         }

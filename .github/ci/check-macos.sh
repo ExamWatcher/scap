@@ -22,9 +22,13 @@ SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
 # Keep PAT configuration process-local: never rewrite the Mac user's global Git
 # configuration or persist a token in a URL, keychain, or cache.
 if [[ -n "${CI_REPO_TOKEN:-}" ]]; then
-    export GIT_CONFIG_COUNT=1
+    # An empty helper resets inherited helpers before adding the CI token.
+    # Otherwise keychain/gh helpers can supply different credentials first.
+    export GIT_CONFIG_COUNT=2
     export GIT_CONFIG_KEY_0=credential.https://github.com.helper
-    export GIT_CONFIG_VALUE_0='!f() { if [ "$1" = get ]; then printf "username=x-access-token\npassword=%s\n" "$CI_REPO_TOKEN"; fi; }; f'
+    export GIT_CONFIG_VALUE_0=''
+    export GIT_CONFIG_KEY_1=credential.https://github.com.helper
+    export GIT_CONFIG_VALUE_1='!f() { if [ "$1" = get ]; then printf "username=x-access-token\npassword=%s\n" "$CI_REPO_TOKEN"; fi; }; f'
 fi
 
 locked=()

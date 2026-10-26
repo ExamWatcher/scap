@@ -177,5 +177,6 @@ impl Capturer {
 }
 
 pub struct RawCapturer<'a> {
+    #[allow(dead_code)]
     capturer: &'a Capturer,
 }

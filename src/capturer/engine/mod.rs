@@ -78,11 +78,11 @@ impl Engine {
 
         #[cfg(target_os = "windows")]
         {
-            let win = win::create_capturer(&options, tx).unwrap();
-            return Ok(Engine {
+            let win = win::create_capturer(options, tx).unwrap();
+            Ok(Engine {
                 win,
                 options: (*options).clone(),
-            });
+            })
         }
 
         #[cfg(target_os = "linux")]
@@ -107,7 +107,7 @@ impl Engine {
         #[cfg(target_os = "windows")]
         {
             self.win.start_capture();
-            return Ok(());
+            Ok(())
         }
 
         #[cfg(target_os = "linux")]
