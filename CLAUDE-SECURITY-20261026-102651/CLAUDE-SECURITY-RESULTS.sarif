@@ -1,0 +1,141 @@
+{
+  "$schema": "https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "Claude Security Plugin for Claude Code",
+          "organization": "Anthropic",
+          "informationUri": "https://claude.com/product/claude-security",
+          "version": "0.11.0",
+          "rules": []
+        }
+      },
+      "automationDetails": {
+        "id": "claude-security-plugin/scan/751d32df-1731-4d65-99fd-bf497f5e5023",
+        "guid": "751d32df-1731-4d65-99fd-bf497f5e5023"
+      },
+      "invocations": [
+        {
+          "executionSuccessful": true,
+          "toolExecutionNotifications": [
+            {
+              "descriptor": {
+                "id": "coverage/skipped-component"
+              },
+              "level": "note",
+              "message": {
+                "text": "Skipped component github-meta-assets: Funding metadata and banner image, no executable logic"
+              }
+            },
+            {
+              "descriptor": {
+                "id": "coverage/skipped-component"
+              },
+              "level": "note",
+              "message": {
+                "text": "Skipped component vscode-settings: Editor settings, not part of shipped product"
+              }
+            }
+          ]
+        }
+      ],
+      "originalUriBaseIds": {
+        "%SRCROOT%": {
+          "description": {
+            "text": "The top level of the scanned repository, or the scanned directory when the scan did not run inside a git checkout."
+          }
+        }
+      },
+      "results": [],
+      "properties": {
+        "claudeSecurityPlugin": {
+          "generated_at": "2026-10-26T10:45:02+00:00",
+          "scan_id": "751d32df-1731-4d65-99fd-bf497f5e5023",
+          "mode": "scan",
+          "scan_prefix": "",
+          "scope": [],
+          "revision": {
+            "versioned": true,
+            "commit": "ac6c46bd214684a554c7fc8356643ed320f22574",
+            "branch": "main",
+            "dirty": false
+          },
+          "revision_source": "self-reported",
+          "effort": "medium",
+          "run_shape": {
+            "requested_effort": "medium",
+            "collapsed": null,
+            "source": "coverage.json",
+            "diff_files": null,
+            "diff_lines": null,
+            "scope_files": null,
+            "empty_diff": false,
+            "empty_scope": false,
+            "researchers_dispatched": 13,
+            "skipped_components": [
+              {
+                "name": "github-meta-assets",
+                "paths": [
+                  ".github/FUNDING.yml",
+                  ".github/banner.gif"
+                ],
+                "reason": "Funding metadata and banner image, no executable logic"
+              },
+              {
+                "name": "vscode-settings",
+                "paths": [
+                  ".vscode"
+                ],
+                "reason": "Editor settings, not part of shipped product"
+              }
+            ],
+            "completeness_check_outcome": "checked",
+            "unaccounted_top_level_dirs": [],
+            "inventory_fallback": null,
+            "top_level_dir_count": 3,
+            "target_files": 35,
+            "component_cap": 24,
+            "research_coverage": {
+              "files": 26,
+              "read": 26,
+              "not_reached": 0,
+              "unaccounted": 0,
+              "outside_components": 9,
+              "capped": false
+            }
+          },
+          "findings": {
+            "total": 0,
+            "critical": 0,
+            "high": 0,
+            "medium": 0,
+            "low": 0
+          },
+          "verification": {
+            "status": "verified",
+            "candidates": 3,
+            "candidates_deduped": 3,
+            "panel_votes": 9,
+            "panel_reviewed_findings": 0,
+            "panel_quorum_findings": 0,
+            "unreviewed_candidate_sites": 0,
+            "incomplete_panel_candidates": 0,
+            "attested_findings": 0,
+            "reason": null,
+            "researchers_dispatched": 13,
+            "researchers_returned": 13
+          },
+          "target_kind": "git-remote"
+        }
+      },
+      "versionControlProvenance": [
+        {
+          "repositoryUri": "https://github.com/ExamWatcher/scap",
+          "revisionId": "ac6c46bd214684a554c7fc8356643ed320f22574"
+        }
+      ]
+    }
+  ]
+}
