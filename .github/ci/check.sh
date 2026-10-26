@@ -39,11 +39,6 @@ if [[ "$mode" == native ]]; then
 fi
 
 case "$mode" in
-    x86_64-apple-darwin|aarch64-apple-darwin)
-        export SDKROOT=/opt/MacOSX15.5.sdk
-        export MACOSX_DEPLOYMENT_TARGET=13.0
-        build=(cargo zigbuild)
-        ;;
     x86_64-pc-windows-msvc|aarch64-pc-windows-msvc)
         # cargo-xwin downloads the Microsoft CRT/Windows SDK and uses clang-cl
         # and lld-link. Neither MinGW nor the Windows GNU ABI is involved.

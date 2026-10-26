@@ -1,99 +1,86 @@
-# Self-hosted CI
+# Self-hosted Linux and native macOS CI
 
-Every push (including non-main branches), same-repository pull request, and manual
-run is checked on the self-hosted **Linux x86_64** runner. The runner must have the
-standard `self-hosted`, `Linux`, and `X64` labels, outbound network access, and a
-Docker daemon accessible to the runner account. No Arch packages, Rust
-installation, Apple SDK paths, or MSVC installation need to be configured on the
-host. Tooling and native development libraries are installed in the Docker image.
+Every push, trusted same-repository pull request, and manual run checks all six
+OS/architecture targets. The test/build audit determines where Darwin jobs run:
 
-The image is built once per workflow; the build jobs use that local image on the
-same server. If more runner servers are added, publish the image to a registry
-instead of relying on the local Docker image store. Docker's layer cache is
-shared between runs and between these repositories' identical Dockerfiles.
+| Repository | macOS routing reason |
+| --- | --- |
+| hwid | macOS-only sysctl key test; public API tests exercise OS collection |
+| processor | macOS process scanner, user lookup and signature verification tests |
+| browser-interface | AppleScript/live browser tests and macOS bundle tests |
+| scap | cidre's Objective-C Xcode project requires native xcodebuild |
+| desktop | Native dependencies plus system, permissions and hardware probes |
+| picon | No macOS tests: keep cargo-zigbuild on Linux |
+| cli | Pure Go: keep the Go cross-compiler on Linux |
 
-## Known macOS blocker
+The Rust libraries' Linux jobs build x86_64/ARM64 Linux and **MSVC** Windows using
+the Docker image. It no longer installs Zig or an Apple SDK for these jobs.
+Native Linux runs rustfmt, Clippy, default/all-feature tests and doctests.
+Windows uses cargo-xwin/clang-cl/lld-link and the Microsoft CRT/SDK, not MinGW.
+Cross-built Linux ARM64/Windows tests are linked but not executed.
 
-Both Darwin jobs are deliberately enabled and currently **fail**, not skip or
-report success. `cidre 0.9.2` invokes Apple's `xcodebuild` to compile its bundled
-Objective-C `pomace.xcodeproj`. That executable is not available on Linux.
-Installing cargo-zigbuild plus an Apple SDK handles Rust/linking but does not
-translate or build that Xcode project. xtool's documented SwiftPM/iOS workflow is
-not a drop-in replacement for this macOS Objective-C Xcode project either.
+## The M2 runner
 
-A future fix needs a verified Linux-native build of cidre's Objective-C archives
-(or upstream support), or a native macOS runner. Do not bypass the build using
-`DOCS_RS`, empty archives, `continue-on-error`, or check-only jobs: those would
-conceal a real unsupported build. The failure is retained explicitly by request.
-Linux ARM64 and Windows ARM64 MSVC cross-builds were verified locally.
+Register an organization runner using the macOS ARM64 runner distribution, with
+the standard labels **self-hosted, macOS, ARM64**. Grant it repository access to
+**hwid, processor, browser-interface, scap and desktop**. picon/cli/API/web jobs
+do not need this runner. Jobs queue until a matching runner is online.
 
-## Checks
+Install full Xcode (not just Command Line Tools: cidre invokes xcodebuild), select
+its Developer directory with xcode-select, accept its license, and finish Xcode's
+first-launch setup. Keep the active Xcode/SDK version under your control. Rust is
+installed by the workflow. The Mac does not need Docker, Zig or downloaded SDKs.
 
-- Native Linux: rustfmt, Clippy with warnings denied, default/all-feature tests,
-  and all-feature doctests.
-- Cross-builds: default and all features, including test harnesses, examples, and
-  binaries, for all six targets:
-  - `x86_64-apple-darwin`
-  - `aarch64-apple-darwin`
-  - `x86_64-pc-windows-msvc`
-  - `aarch64-pc-windows-msvc`
-  - `x86_64-unknown-linux-gnu`
-  - `aarch64-unknown-linux-gnu`
+Both Darwin architectures are built against Apple's native SDK. Only the host
+**aarch64-apple-darwin** tests and doctests execute. Intel tests are compiled and
+linked, not run: Rosetta is not assumed. This does not claim Intel runtime/CPUID
+coverage; that needs an Intel Mac or an explicitly managed Rosetta test lane.
 
-macOS uses cargo-zigbuild and an automatically downloaded, SHA-256-verified macOS
-15.5 SDK. Zig is not a replacement for Apple's SDK; the container supplies it.
-Windows uses cargo-xwin, clang-cl, lld-link, and Microsoft's downloaded CRT/SDK,
-**not MinGW/Windows GNU**. Linux ARM64 uses GCC and ARM64 PipeWire/DBus development
-libraries, including the correct pkg-config and bindgen paths. Use of these SDKs
-is subject to their respective Apple/Microsoft licenses; cargo-xwin's use implies
-acceptance of Microsoft's SDK license.
-
-Cross-compiled tests are **compiled and linked, not run**. Running Darwin/Windows
-or ARM64 tests requires native runners or a separately maintained emulator setup.
-Tracked Cargo.lock files are enforced with `--locked`; libraries without a tracked
-lockfile resolve dependencies in a disposable working copy.
-
-## Caching
-
-`actions/cache@v4` restores and saves Cargo registry/git downloads and compiled
-`target/` output. Cross jobs also cache cargo-xwin's downloaded Microsoft SDK/CRT
-and Zig's cache. Keys separate native checks and each target, include the actual
-Rust compiler version plus Dockerfile/manifest/lockfile fingerprints, and save a
-new snapshot for each commit. Restore prefixes reuse the previous build when only
-source changes, and reuse downloads/build output after dependency changes. Cargo
-itself validates compiler flags and dependency fingerprints before reusing output.
-These are build caches, not uploaded release artifacts.
-
-Docker retains its toolchain-image build layers on the server. Per-run image tags
-are deleted after the build jobs; shared Docker layers are not pruned. The first
-run downloads toolchains/SDKs, but later builds reuse the layers and caches. GitHub
-may evict old caches according to repository cache quotas.
-
-## Isolation and resources
-
-Fork pull requests are intentionally skipped: arbitrary fork code must not run on
-a persistent self-hosted server. Review the change and push it to a trusted branch
-to run CI. Never switch to `pull_request_target` to bypass this guard. Trusted code
-can still access the host through its build scripts, so only trusted contributors
-should have write access.
-
-The source is mounted read-only, the container runs as the runner's UID/GID, and
-all writable state lives in per-job temporary directories. Only the selected
-build caches are saved by the cache action; working copies are never cached.
-Temporary directories are cleaned after cache post-steps (and by the runner).
-Cross jobs are limited to two parallel jobs per workflow and two compiler workers
-each. There is no cross-ref concurrency cancellation:
-each pushed revision gets a run. This is not a host-wide concurrency limit; size
-the runner's worker count for simultaneous workflows across repositories.
-
-To reproduce a check on a Linux x86_64 machine from the repository root:
+Run locally from a repository root with:
 
 ```bash
-docker build -t ew-rust-ci:local .github/ci
-cache=$(mktemp -d)
-trap 'rm -rf "$cache"' EXIT
-docker run --rm --user "$(id -u):$(id -g)" \
-  -e HOME=/ci-cache -v "$cache:/ci-cache" -v "$PWD:/work:ro" -w /work \
-  ew-rust-ci:local bash .github/ci/check.sh aarch64-pc-windows-msvc
-# Replace the triple with `native` for formatting/lints/runtime tests.
+bash .github/ci/check-macos.sh aarch64-apple-darwin
+bash .github/ci/check-macos.sh x86_64-apple-darwin
 ```
+
+## GUI, permissions and test coverage
+
+Use a **dedicated macOS login account**, not your personal browser session.
+Run the runner as that user's LaunchAgent/interactive process, not a root or
+system daemon. browser-interface tests inspect installed apps, live processes,
+profile files and AppleScript browser tabs. Use a logged-in GUI session and
+pre-authorize the responsible runner/terminal/test host for Automation/System
+Events and the test browsers. No browser is installed or launched by CI; without
+installed/running test apps some tests pass with empty results. A green suite is
+not proof that every browser was exercised. Do not use personal browsing data.
+
+hwid and processor need no GUI permissions or signing identity for ordinary tests.
+scap's current three tests are frame conversion tests, not real screen capture;
+its need for Xcode is a build requirement. Actual screen-capture testing needs a
+display session and Screen Recording permission, but that coverage is not added
+by merely running cargo test. Desktop permission probes can also pass their JSON
+shape assertions while reporting denied permissions. See desktop/docs/MACOS_CI.md
+for the wider audit and signing distinction.
+
+## Credentials, caches and isolation
+
+processor requires a **CI_REPO_TOKEN** Actions secret: an approved fine-grained
+PAT for ExamWatcher/api with Contents read-only. The ordinary GITHUB_TOKEN cannot
+read a different private repository. Store the PAT as a repository secret or an
+organization secret restricted to the consuming repository. Do not commit it.
+The native helper is process-local and never modifies the Mac user's Git config
+or stores credentials in Git URLs. Desktop needs its existing TEST secret (or
+CI_REPO_TOKEN) with access to all of its private Git dependencies.
+
+`actions/cache@v4` caches Cargo registry/git downloads and compiled target output.
+Native macOS keys separate each architecture and include Rust, active Apple SDK,
+manifest/lockfile/script fingerprints and commit, with incremental restore keys.
+Linux additionally caches xwin SDK/CRT downloads and retains Docker build layers.
+Only the selected build caches are saved, never source copies or PAT helpers.
+Tracked Cargo.lock files are enforced with --locked. Actions use version tags.
+
+Fork pull requests are skipped on these persistent runners. Review outside code
+and workflow changes before allowing it onto trusted branches. Never use
+pull_request_target to run fork code with secrets. Limit write access and runner
+repository access: the label guard is routing, not a sandbox. Keep the M2 online,
+on power, and awake during work; GUI tests additionally need a logged-in session.

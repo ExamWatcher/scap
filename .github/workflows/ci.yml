@@ -89,11 +89,6 @@ jobs:
       max-parallel: 2
       matrix:
         target:
-          # cidre 0.9.2 invokes Apple's xcodebuild for its Objective-C pomace.
-          # Zig/SDK setup cannot replace that build. Keep real macOS builds
-          # enabled and visibly failing until the dependency supports Linux.
-          - x86_64-apple-darwin
-          - aarch64-apple-darwin
           - x86_64-pc-windows-msvc
           - aarch64-pc-windows-msvc
           - x86_64-unknown-linux-gnu
@@ -137,6 +132,54 @@ jobs:
       - name: Remove disposable working copy
         if: always()
         run: rm -rf "$CI_CACHE/work"
+
+  macos:
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    name: macOS build and native tests (${{ matrix.target }})
+    runs-on: [self-hosted, macOS, ARM64]
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_TARGET_DIR: >-
+        ${{ github.workspace }}/target/macos-${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Identify Rust and Apple SDK versions
+        id: rust
+        run: |
+          rust=$(rustc --version | tr ' ' '-')
+          sdk=$(xcrun --sdk macosx --show-sdk-version)
+          echo "version=$rust-sdk$sdk" >> "$GITHUB_OUTPUT"
+      - name: Restore native macOS build cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/macos-${{ matrix.target }}
+          key: >-
+            macos-v1-${{ matrix.target }}-${{ steps.rust.outputs.version }}-${{
+            hashFiles('Cargo.lock', 'Cargo.toml',
+            '.github/ci/check-macos.sh') }}-${{ github.sha }}
+          restore-keys: >-
+            macos-v1-${{ matrix.target }}-${{ steps.rust.outputs.version }}-
+      - name: Build both architectures; run only native ARM64 tests
+        env:
+          TARGET: ${{ matrix.target }}
+          CI_REPO_TOKEN: ${{ secrets.CI_REPO_TOKEN }}
+        run: bash .github/ci/check-macos.sh "$TARGET"
 
   cleanup:
     name: Remove per-run containers and temporary files
