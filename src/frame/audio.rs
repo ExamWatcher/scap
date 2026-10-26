@@ -11,6 +11,8 @@ pub struct AudioFrame {
 }
 
 impl AudioFrame {
+    // Constructed by the macOS/Windows engines; unused on Linux.
+    #[allow(dead_code)]
     pub(crate) fn new(
         format: AudioFormat,
         channels: u16,

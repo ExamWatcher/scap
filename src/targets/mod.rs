@@ -60,6 +60,8 @@ pub fn get_all_targets() -> Vec<Target> {
 }
 
 #[allow(unused_variables)]
+// Called from the macOS/Windows engines only; unused on Linux.
+#[allow(dead_code)]
 pub fn get_scale_factor(target: &Target) -> f64 {
     #[cfg(target_os = "macos")]
     return mac::get_scale_factor(target);
@@ -83,6 +85,8 @@ pub fn get_main_display() -> Display {
 }
 
 #[allow(unused_variables)]
+// Called from the macOS/Windows engines only; unused on Linux.
+#[allow(dead_code)]
 pub fn get_target_dimensions(target: &Target) -> (u64, u64) {
     #[cfg(target_os = "macos")]
     return mac::get_target_dimensions(target);
