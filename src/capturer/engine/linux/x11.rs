@@ -535,9 +535,12 @@ impl X11Grabber {
     }
 
     fn snapshot_window(&mut self, window: Window) -> Result<GetImageReply, GrabFailure> {
-        if self.composite
-            && let Some(reply) = self.composite_snapshot(window)
-        {
+        let composite = if self.composite {
+            self.composite_snapshot(window)
+        } else {
+            None
+        };
+        if let Some(reply) = composite {
             return Ok(reply);
         }
 
@@ -1209,6 +1212,21 @@ mod tests {
         assert_eq!(frame.data.len(), 4 * 3 * 4);
     }
 
+    fn test_frame_channel() -> (FrameSender, crate::capturer::FrameReceiver) {
+        #[cfg(not(feature = "hotpath"))]
+        {
+            mpsc::sync_channel(2)
+        }
+        #[cfg(feature = "hotpath")]
+        {
+            hotpath::channel!(
+                mpsc::sync_channel::<crate::capturer::engine::ChannelItem>(2),
+                capacity = 2,
+                label = "x11 test"
+            )
+        }
+    }
+
     #[test]
     #[ignore = "needs a live X server"]
     fn capture_root_smoke() {
@@ -1218,7 +1236,7 @@ mod tests {
             fps: 30,
             ..Options::default()
         };
-        let (tx, rx) = mpsc::sync_channel(2);
+        let (tx, rx) = test_frame_channel();
         let mut capturer = create_capturer(&options, tx, X11CaptureTarget::Monitor(0))
             .unwrap_or_else(|error| panic!("could not create an X11 capturer: {error}"));
 
@@ -1258,7 +1276,7 @@ mod tests {
     #[test]
     #[ignore = "needs a live X server"]
     fn a_bogus_window_is_an_error_not_a_panic() {
-        let (tx, _rx) = mpsc::sync_channel(2);
+        let (tx, _rx) = test_frame_channel();
         // `u32::MAX` is outside every server's XID range, so this can only
         // fail -- the point is that it fails as `Err`, not as a panic.
         let result = create_capturer(&Options::default(), tx, X11CaptureTarget::Window(u32::MAX));
@@ -1307,7 +1325,7 @@ mod tests {
             fps: 30,
             ..Options::default()
         };
-        let (tx, rx) = mpsc::sync_channel(2);
+        let (tx, rx) = test_frame_channel();
         let mut capturer = create_capturer(&options, tx, X11CaptureTarget::Window(window))
             .unwrap_or_else(|error| panic!("could not create a window capturer: {error}"));
         capturer.start_capture();
