@@ -24,14 +24,18 @@ fn describe(target: &Target) -> String {
             ..
         }) => {
             let title = if title.is_empty() { "<unnamed>" } else { title };
-            format!("window  id={id:<10} handle={raw_handle:<10} {title}")
+            let handle = format!("{raw_handle:?}");
+            format!("window  id={id:<10} handle={handle:<10} {title}")
         }
         Target::Display(Display {
             id,
             title,
             raw_handle,
             ..
-        }) => format!("display id={id:<10} handle={raw_handle:<10} {title}"),
+        }) => {
+            let handle = format!("{raw_handle:?}");
+            format!("display id={id:<10} handle={handle:<10} {title}")
+        }
     }
 }
 

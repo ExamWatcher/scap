@@ -759,8 +759,10 @@ impl LinuxCapturer {
         // The loop thread held the only raw-buffer sender, and it is gone now
         // (joined or panicked, in which case unwinding dropped it), so the
         // worker's `recv()` fails and the join below cannot hang.
-        if let Some(worker) = self.worker_join_handle.take()
-            && worker.join().is_err()
+        if self
+            .worker_join_handle
+            .take()
+            .is_some_and(|worker| worker.join().is_err())
         {
             eprintln!("conversion worker panicked");
         }
