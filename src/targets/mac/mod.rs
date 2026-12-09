@@ -64,6 +64,27 @@ fn get_display_name(display_id: cg::DirectDisplayId) -> String {
     }
 }
 
+/// Enumerates displays only, skipping window inspection.
+pub fn get_display_targets() -> Vec<Display> {
+    let content = match block_on(sc::ShareableContent::current()) {
+        Ok(content) => content,
+        Err(_) => return Vec::new(),
+    };
+
+    content
+        .displays()
+        .iter()
+        .map(|display| {
+            let id = display.display_id();
+            super::Display {
+                id: id.0,
+                title: get_display_name(id),
+                raw_handle: id,
+            }
+        })
+        .collect()
+}
+
 /// Enumerates displays then windows.
 ///
 /// Never panics: no permission yet, or a stale entry, is an ordinary state for a

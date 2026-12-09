@@ -209,6 +209,27 @@ pub fn enumeration() -> LinuxEnumeration {
     linux::enumeration()
 }
 
+/// Returns only capturable displays, without enumerating top-level windows.
+///
+/// Avoids scanning every open window's title on every capture tick when callers
+/// only record screens.
+pub fn get_display_targets() -> Vec<Display> {
+    #[cfg(target_os = "macos")]
+    return mac::get_display_targets();
+
+    #[cfg(target_os = "windows")]
+    return win::get_display_targets();
+
+    #[cfg(target_os = "linux")]
+    return linux::get_all_targets()
+        .into_iter()
+        .filter_map(|target| match target {
+            Target::Display(display) => Some(display),
+            Target::Window(_) => None,
+        })
+        .collect();
+}
+
 /// Returns a list of targets that can be captured.
 ///
 /// Empty is a valid answer on every platform (no permission yet, headless

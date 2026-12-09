@@ -4,6 +4,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
+use std::time::{Duration, Instant};
 
 use engine::ChannelItem;
 
@@ -19,18 +20,16 @@ pub use engine::get_output_frame_size;
 ///
 /// All engines push into this queue; a slow consumer (e.g. 1 screenshot/sec
 /// against a 60fps producer) used to grow it without limit -> OOM. With a
-/// bounded queue the producers use non-blocking `try_send` and drop the
-/// newest frame when full, so memory stays at `CAP x frame size` worst case
-/// (1080p BGRA ~8.3MB -> ~17MB) on every OS. A keeping-up consumer never
-/// sees a drop: one slot covers the producer-consumer phase offset, the
-/// second absorbs a single late take. Down from 4: the Windows engine paces
-/// itself to `Options.fps`, so slots three and four only ever held frames a
-/// 1 Hz consumer had already decided not to look at.
+/// bounded 1-slot queue the producers use non-blocking `try_send` and drop the
+/// newest frame when full, so memory stays at `1 x frame size` worst case
+/// (1080p BGRA ~8.3MB) on every OS. Down from 4 -> 2 -> 1: the engines pace
+/// themselves to `Options.fps`, so extra queued slots only held stale full-frame
+/// buffers that slow consumers immediately drained and discarded.
 ///
 /// Audio shares this queue: when `Options.captures_audio` is on, `Frame::Audio`
-/// items compete with video for the same two slots, so the drop-newest policy
+/// items compete with video for the same slot, so the drop-newest policy
 /// and the memory bound above apply to a video+audio stream combined.
-pub(crate) const FRAME_QUEUE_CAP: usize = 2;
+pub(crate) const FRAME_QUEUE_CAP: usize = 1;
 
 /// Requested output resolution. Every variant except `Captured` asks the engine
 /// to fit the captured image into the given height (width follows the source
@@ -295,48 +294,80 @@ impl Capturer {
         self.engine.stop();
     }
 
+    /// Whether the OS capture stream reported an unexpected stop or error
+    /// (Windows `on_closed` or macOS `stream:didStopWithError:`).
+    pub fn has_error(&self) -> bool {
+        self.engine.has_stopped_with_error()
+    }
+
     /// Get the next captured frame.
     ///
-    /// Blocks until a frame is available. Channel items the engine cannot turn
-    /// into a frame (e.g. a macOS sample buffer with an unsupported format) are
-    /// skipped, so this keeps looping until it has a `Frame`.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Err(RecvError)` when the capturer is not running (never started,
-    /// already stopped, or start failed) instead of blocking forever: the engines
-    /// keep `FrameSender` clones alive inside OS callbacks, so the channel never
-    /// disconnects after `stop_capture` and a plain `recv()` would hang the
-    /// caller. Use [`Capturer::try_next_frame`] if you want to drain frames that
-    /// were queued before the stop.
+    /// Blocks until a frame is available, polling in 50 ms slices so an OS-side
+    /// stream stop (`has_error()`) or `stop_capture()` wakes the caller instead
+    /// of hanging forever.
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub fn get_next_frame(&self) -> Result<Frame, mpsc::RecvError> {
-        if !self.running.load(Ordering::Acquire) {
-            return Err(mpsc::RecvError);
-        }
-
         loop {
-            let res = self.rx.recv()?;
+            if !self.running.load(Ordering::Acquire) || self.engine.has_stopped_with_error() {
+                return Err(mpsc::RecvError);
+            }
 
-            if let Some(frame) = self.engine.process_channel_item(res) {
-                return Ok(frame);
+            match self.rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(res) => {
+                    if let Some(frame) = self.engine.process_channel_item(res) {
+                        return Ok(frame);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(mpsc::RecvError),
+            }
+        }
+    }
+
+    /// Wait up to `timeout` for the next captured frame.
+    ///
+    /// Returns `Err(RecvTimeoutError::Disconnected)` immediately when the
+    /// capturer is stopped or the OS stream stopped with an error (`has_error()`),
+    /// and `Err(RecvTimeoutError::Timeout)` when no frame arrived within `timeout`
+    /// (for example on a completely static display).
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
+    pub fn get_next_frame_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<Frame, mpsc::RecvTimeoutError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if !self.running.load(Ordering::Acquire) || self.engine.has_stopped_with_error() {
+                return Err(mpsc::RecvTimeoutError::Disconnected);
+            }
+
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(mpsc::RecvTimeoutError::Timeout);
+            }
+            let slice = remaining.min(Duration::from_millis(50));
+
+            match self.rx.recv_timeout(slice) {
+                Ok(res) => {
+                    if let Some(frame) = self.engine.process_channel_item(res) {
+                        return Ok(frame);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if Instant::now() >= deadline {
+                        return Err(mpsc::RecvTimeoutError::Timeout);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(mpsc::RecvTimeoutError::Disconnected);
+                }
             }
         }
     }
 
     /// Non-blocking drain step: returns the next queued video frame if one is
     /// ready, `Ok(None)` when the queue is empty, and `Err(RecvError)` when the
-    /// producer has disconnected (same disconnect semantics as `get_next_frame`).
-    ///
-    /// Cross-platform: works on Windows, macOS and Linux.
-    ///
-    /// Deliberately *not* gated on `running` (unlike `get_next_frame`): this call
-    /// cannot block, so the hang it guards against is impossible here, and after
-    /// `stop_capture` the queue can still hold frames the consumer has not taken.
-    /// Returning `Err(RecvError)` there would silently discard them and would
-    /// also break the `Ok(None) == queue empty` contract (both conditions would
-    /// be reachable for the same empty queue). Callers that need to distinguish
-    /// "stopped" from "empty" should track their own state.
+    /// producer has disconnected or stopped with an OS error.
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub fn try_next_frame(&self) -> Result<Option<Frame>, mpsc::RecvError> {
         loop {
@@ -346,7 +377,12 @@ impl Capturer {
                         return Ok(Some(frame));
                     }
                 }
-                Err(mpsc::TryRecvError::Empty) => return Ok(None),
+                Err(mpsc::TryRecvError::Empty) => {
+                    if self.engine.has_stopped_with_error() {
+                        return Err(mpsc::RecvError);
+                    }
+                    return Ok(None);
+                }
                 Err(mpsc::TryRecvError::Disconnected) => return Err(mpsc::RecvError),
             }
         }
@@ -419,4 +455,20 @@ impl Drop for Capturer {
 #[cfg(target_os = "macos")]
 pub struct RawCapturer<'a> {
     capturer: &'a Capturer,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_queue_cap_is_single_slot() {
+        assert_eq!(FRAME_QUEUE_CAP, 1);
+    }
+
+    #[test]
+    fn display_targets_enumeration_never_panics() {
+        let displays = crate::get_display_targets();
+        let _ = displays.len();
+    }
 }

@@ -58,6 +58,8 @@ pub struct Engine {
 
     #[cfg(target_os = "windows")]
     win: win::WCStream,
+    #[cfg(target_os = "windows")]
+    error_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
 
     /// Either the portal/PipeWire backend or the native X11 one, resolved at
     /// build time from the requested target (see `linux::backend_for`).
@@ -82,18 +84,12 @@ impl Engine {
 
         #[cfg(target_os = "windows")]
         {
-            // Audio device / Graphics Capture setup is fallible (no default
-            // output device, no audio endpoint, capture unsupported...); it must
-            // surface as `CapturerBuildError` so `Capturer::build` can report it,
-            // never as a panic escaping the public API. `options` is only ever
-            // read, so pass the reference through without re-borrowing it.
-            //
-            // Tail expression (no `return`) so every platform arm of `new` has
-            // the same shape.
-            let win = win::create_capturer(options, tx)
+            let error_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let win = win::create_capturer(options, tx, error_flag.clone())
                 .map_err(|error| CapturerBuildError::Engine(error.to_string()))?;
             Ok(Engine {
                 win,
+                error_flag,
                 options: (*options).clone(),
             })
         }
@@ -165,6 +161,18 @@ impl Engine {
     /// takes `&self` (it never mutates the engine or the capture).
     pub fn get_output_frame_size(&self) -> [u32; 2] {
         get_output_frame_size(&self.options)
+    }
+
+    /// Whether the underlying OS capture stream reported an unexpected stop or error.
+    pub fn has_stopped_with_error(&self) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            self.error_flag.load(std::sync::atomic::Ordering::Acquire)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            false
+        }
     }
 
     pub fn process_channel_item(&self, data: ChannelItem) -> Option<Frame> {

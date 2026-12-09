@@ -13,7 +13,7 @@ pub use targets::{Display, Target};
 pub use targets::Window;
 #[cfg(target_os = "linux")]
 pub use targets::{LinuxBackend, LinuxEnumeration, enumeration};
-pub use targets::{get_all_targets, get_main_display};
+pub use targets::{get_all_targets, get_display_targets, get_main_display};
 pub use utils::has_permission;
 pub use utils::is_supported;
 pub use utils::request_permission;
