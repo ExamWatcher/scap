@@ -1,6 +1,25 @@
 use super::{Display, Target};
 use windows_capture::{monitor::Monitor, window::Window};
 
+/// Enumerates attached monitors only, without scanning top-level windows.
+pub fn get_display_targets() -> Vec<Display> {
+    let mut displays = Vec::new();
+    if let Ok(monitors) = Monitor::enumerate() {
+        displays.extend(monitors.into_iter().map(|display| {
+            let title = display
+                .device_name()
+                .unwrap_or_else(|_| format!("Display {}", display.as_raw_hmonitor() as usize));
+
+            super::Display {
+                id: display.as_raw_hmonitor() as u32,
+                title,
+                raw_handle: display.as_raw_hmonitor() as isize,
+            }
+        }));
+    }
+    displays
+}
+
 /// Enumerates monitors then top-level windows.
 ///
 /// Nothing in here is allowed to panic: this runs inside the caller's target
@@ -9,25 +28,10 @@ use windows_capture::{monitor::Monitor, window::Window};
 /// wholesale enumeration failure (no interactive desktop) yields an empty list,
 /// which callers already treat as "nothing to pick right now".
 pub fn get_all_targets() -> Vec<Target> {
-    let mut targets: Vec<Target> = Vec::new();
-
-    // Add displays to targets
-    if let Ok(displays) = Monitor::enumerate() {
-        targets.extend(displays.into_iter().map(|display| {
-            // A missing DeviceString (common for virtual/remote adapters) is not
-            // a reason to drop the monitor: the handle is still capturable, so
-            // synthesise a label instead of unwrapping.
-            let title = display
-                .device_name()
-                .unwrap_or_else(|_| format!("Display {}", display.as_raw_hmonitor() as usize));
-
-            Target::Display(super::Display {
-                id: display.as_raw_hmonitor() as u32,
-                title,
-                raw_handle: display.as_raw_hmonitor() as isize,
-            })
-        }));
-    }
+    let mut targets: Vec<Target> = get_display_targets()
+        .into_iter()
+        .map(Target::Display)
+        .collect();
 
     // Add windows to targets
     if let Ok(windows) = Window::enumerate() {

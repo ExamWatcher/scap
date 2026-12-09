@@ -45,7 +45,7 @@ impl sc::stream::DelegateImpl for ErrorHandler {
         eprintln!("Screen capture error occurred.");
         self.inner_mut()
             .error_flag
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 }
 
