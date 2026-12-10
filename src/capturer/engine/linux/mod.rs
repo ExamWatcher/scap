@@ -980,4 +980,99 @@ mod tests {
         // instead of being forwarded with a corrupt stride.
         assert_eq!(convert_to_bgra(raw(VideoFormat::BGRA, 2, 2, pixels)), None);
     }
+
+    #[test]
+    fn each_padded_or_packed_layout_converts_to_opaque_bgra() {
+        // One pixel, r=1 g=2 b=3, in each layout the portal may negotiate.
+        let cases = [
+            (VideoFormat::RGBx, vec![1, 2, 3, 9]),
+            (VideoFormat::RGB, vec![1, 2, 3]),
+            (VideoFormat::xBGR, vec![9, 3, 2, 1]),
+            (VideoFormat::BGRx, vec![3, 2, 1, 9]),
+        ];
+        for (format, pixel) in cases {
+            assert_eq!(
+                convert_to_bgra(raw(format, 1, 1, pixel)),
+                Some(vec![3, 2, 1, 255]),
+                "{format:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_largest_side_an_i32_can_hold_is_accepted_and_one_past_it_is_not() {
+        let max = i32::MAX as u32;
+        assert!(layout_lengths(VideoFormat::BGRA, max, 1).is_some());
+        assert!(layout_lengths(VideoFormat::BGRA, 1, max).is_some());
+        assert_eq!(layout_lengths(VideoFormat::BGRA, max + 1, 1), None);
+        assert_eq!(layout_lengths(VideoFormat::BGRA, 1, max + 1), None);
+    }
+
+    /// Run `wait_for_start` on another thread and report whether it returned within a second.
+    fn wakes(state: &std::sync::Arc<State>, act: impl FnOnce(&State)) -> bool {
+        let waiter = std::sync::Arc::clone(state);
+        let (done, returned) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            waiter.wait_for_start();
+            let _ = done.send(());
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(returned.try_recv().is_err(), "the loop thread did not park before the wake");
+        act(state);
+        returned.recv_timeout(std::time::Duration::from_secs(1)).is_ok()
+    }
+
+    #[test]
+    fn the_loop_runs_only_between_start_and_stop() {
+        let state = State::new();
+        assert!(!state.running(), "not before start");
+        state.start();
+        assert!(state.running());
+        state.request_stop();
+        assert!(!state.running(), "not after stop");
+        assert!(!state.stream_failed(), "a stop is not a stream error");
+
+        let stopped_first = State::new();
+        stopped_first.request_stop();
+        stopped_first.start();
+        assert!(!stopped_first.running(), "a stop before the start wins");
+    }
+
+    #[test]
+    fn a_parked_loop_thread_wakes_on_start_stop_or_teardown() {
+        assert!(wakes(&std::sync::Arc::new(State::new()), State::start));
+        assert!(wakes(&std::sync::Arc::new(State::new()), State::request_stop));
+        assert!(wakes(&std::sync::Arc::new(State::new()), State::withdraw_loop));
+        assert!(wakes(&std::sync::Arc::new(State::new()), State::signal_stream_error));
+    }
+
+    #[test]
+    fn a_stream_error_stops_the_loop_and_is_remembered() {
+        let state = State::new();
+        state.start();
+        state.signal_stream_error();
+        assert!(state.stream_failed());
+        assert!(!state.running());
+    }
+
+    #[test]
+    fn dropping_the_loop_guard_withdraws_the_loop_even_on_an_early_return() {
+        let state = State::new();
+        state.start();
+        state.publish_loop(0xdead_beef);
+        drop(LoopGuard(&state));
+        assert_eq!(state.lock().loop_ptr, None);
+        assert!(!state.running());
+    }
+
+    #[test]
+    fn withdrawing_the_loop_also_stops_it() {
+        let state = State::new();
+        state.start();
+        state.publish_loop(0xdead_beef);
+        assert_eq!(state.lock().loop_ptr, Some(0xdead_beef));
+        state.withdraw_loop();
+        assert_eq!(state.lock().loop_ptr, None);
+        assert!(!state.running());
+    }
 }

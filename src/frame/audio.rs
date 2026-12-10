@@ -131,3 +131,62 @@ impl From<cpal::SampleFormat> for AudioFormat {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(format: AudioFormat, channels: u16, planar: bool, samples: usize) -> AudioFrame {
+        let len = samples * format.sample_size() * channels as usize;
+        let data = (0..len).map(|byte| byte as u8).collect();
+        AudioFrame::new(format, channels, planar, data, samples, 48_000, SystemTime::UNIX_EPOCH)
+    }
+
+    #[test]
+    fn each_format_has_its_own_sample_size() {
+        let sizes = [
+            (AudioFormat::I8, 1),
+            (AudioFormat::U8, 1),
+            (AudioFormat::I16, 2),
+            (AudioFormat::U16, 2),
+            (AudioFormat::I32, 4),
+            (AudioFormat::U32, 4),
+            (AudioFormat::F32, 4),
+            (AudioFormat::I64, 8),
+            (AudioFormat::U64, 8),
+            (AudioFormat::F64, 8),
+        ];
+        for (format, size) in sizes {
+            assert_eq!(format.sample_size(), size, "{format:?}");
+        }
+    }
+
+    #[test]
+    fn a_frame_reports_what_it_was_built_with() {
+        let audio = frame(AudioFormat::I16, 2, false, 3);
+        assert_eq!(audio.channels(), 2);
+        assert_eq!(audio.rate(), 48_000);
+        assert!(!audio.is_planar());
+        assert_eq!(audio.sample_count(), 3);
+        assert_eq!(audio.raw_data(), (0..12).collect::<Vec<u8>>().as_slice());
+        assert_eq!(audio.time(), SystemTime::UNIX_EPOCH);
+    }
+
+    #[test]
+    fn interleaved_audio_is_one_plane_holding_everything() {
+        let audio = frame(AudioFormat::I16, 2, false, 3);
+        assert_eq!(audio.planes(), 1);
+        assert_eq!(audio.plane_data(0), audio.raw_data());
+    }
+
+    #[test]
+    fn planar_audio_has_one_plane_per_channel() {
+        let audio = frame(AudioFormat::I16, 3, true, 3);
+        assert!(audio.is_planar());
+        assert_eq!(audio.planes(), 3);
+        // Each plane is sample_count * sample_size = 6 bytes, back to back.
+        assert_eq!(audio.plane_data(0), &[0, 1, 2, 3, 4, 5]);
+        assert_eq!(audio.plane_data(1), &[6, 7, 8, 9, 10, 11]);
+        assert_eq!(audio.plane_data(2), &[12, 13, 14, 15, 16, 17]);
+    }
+}

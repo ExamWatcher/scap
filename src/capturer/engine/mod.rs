@@ -184,3 +184,14 @@ impl Engine {
         return Some(data);
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linux_reports_no_output_size_rather_than_guessing_one() {
+        // The portal negotiates the buffer size, so there is nothing to compute before a capture.
+        assert_eq!(get_output_frame_size(&Options::default()), [0, 0]);
+    }
+}

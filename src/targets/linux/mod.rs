@@ -27,12 +27,17 @@ mod x11;
 
 /// Whether this process runs under a Wayland compositor.
 pub(crate) fn is_wayland_session() -> bool {
-    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty())
+    names_a_display(std::env::var_os("WAYLAND_DISPLAY"))
 }
 
 /// Whether a usable X11 display is reachable.
 pub(crate) fn is_x11_session() -> bool {
-    std::env::var_os("DISPLAY").is_some_and(|value| !value.is_empty()) && x11::is_available()
+    names_a_display(std::env::var_os("DISPLAY")) && x11::is_available()
+}
+
+/// A display variable counts only when it is set to something: an empty one names no server.
+fn names_a_display(value: Option<std::ffi::OsString>) -> bool {
+    value.is_some_and(|value| !value.is_empty())
 }
 
 /// Backend to use when the caller named no target.
@@ -41,7 +46,12 @@ pub(crate) fn is_x11_session() -> bool {
 /// exists only for legacy clients and the X server sees a partial view of the
 /// desktop. Preferring X11 there would quietly capture the wrong thing.
 pub(crate) fn default_backend() -> LinuxBackend {
-    if is_wayland_session() || !is_x11_session() {
+    backend_for(is_wayland_session(), is_x11_session)
+}
+
+/// [`default_backend`]'s rule; the X11 probe runs only when Wayland did not already decide.
+fn backend_for(wayland: bool, x11: impl FnOnce() -> bool) -> LinuxBackend {
+    if wayland || !x11() {
         LinuxBackend::Portal
     } else {
         LinuxBackend::X11
@@ -120,4 +130,24 @@ pub fn get_target_dimensions(target: &Target) -> (u64, u64) {
 #[allow(unused_variables)]
 pub fn get_scale_factor(target: &Target) -> f64 {
     1.0
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_display_variable_names_no_server() {
+        assert!(!names_a_display(None));
+        assert!(!names_a_display(Some("".into())));
+        assert!(names_a_display(Some("wayland-0".into())));
+    }
+
+    #[test]
+    fn wayland_wins_and_x11_is_chosen_only_when_it_is_alone_and_reachable() {
+        assert_eq!(backend_for(true, || true), LinuxBackend::Portal, "XWayland");
+        assert_eq!(backend_for(true, || false), LinuxBackend::Portal);
+        assert_eq!(backend_for(false, || true), LinuxBackend::X11);
+        assert_eq!(backend_for(false, || false), LinuxBackend::Portal, "headless");
+    }
 }
