@@ -42,6 +42,26 @@ mod portal;
 static CAPTURER_STATE: AtomicU8 = AtomicU8::new(0);
 static STREAM_STATE_CHANGED_TO_ERROR: AtomicBool = AtomicBool::new(false);
 
+/// Pixel formats offered to PipeWire, the first being the preferred one.
+/// Every entry must have a matching frame type in [`video_frame`].
+const OFFERED_VIDEO_FORMATS: [VideoFormat; 3] =
+    [VideoFormat::RGB, VideoFormat::RGBx, VideoFormat::BGRx];
+
+/// `EnumFormat` choice for [`OFFERED_VIDEO_FORMATS`].
+fn offered_video_formats() -> pw::spa::pod::Value {
+    let [default, alternatives @ ..] = OFFERED_VIDEO_FORMATS;
+    pw::spa::pod::Value::Choice(pw::spa::pod::ChoiceValue::Id(pw::spa::utils::Choice(
+        pw::spa::utils::ChoiceFlags::empty(),
+        pw::spa::utils::ChoiceEnum::Enum {
+            default: pw::spa::utils::Id(default.as_raw()),
+            alternatives: alternatives
+                .iter()
+                .map(|f| pw::spa::utils::Id(f.as_raw()))
+                .collect(),
+        },
+    )))
+}
+
 #[derive(Clone)]
 struct ListenerUserData {
     pub tx: mpsc::Sender<Frame>,
@@ -235,16 +255,7 @@ fn pipewire_capturer(
         pw::spa::param::ParamType::EnumFormat,
         pw::spa::pod::property!(FormatProperties::MediaType, Id, MediaType::Video),
         pw::spa::pod::property!(FormatProperties::MediaSubtype, Id, MediaSubtype::Raw),
-        pw::spa::pod::property!(
-            FormatProperties::VideoFormat,
-            Choice,
-            Enum,
-            Id,
-            pw::spa::param::video::VideoFormat::RGB,
-            pw::spa::param::video::VideoFormat::RGBA,
-            pw::spa::param::video::VideoFormat::RGBx,
-            pw::spa::param::video::VideoFormat::BGRx,
-        ),
+        pw::spa::pod::property!(FormatProperties::VideoFormat, offered_video_formats()),
         pw::spa::pod::property!(
             FormatProperties::VideoSize,
             Choice,
@@ -565,6 +576,36 @@ mod tests {
             assert_eq!((width, height), (2, 2), "{format:?}");
             assert_eq!(data, &bytes, "{format:?}");
         }
+    }
+
+    #[test]
+    fn every_offered_format_maps_to_a_video_frame() {
+        for format in OFFERED_VIDEO_FORMATS {
+            let frame = video_frame(video_info(format, 2, 2), vec![0; 16]);
+            assert!(matches!(frame, Frame::Video(_)), "{format:?}");
+        }
+    }
+
+    #[test]
+    fn format_choice_prefers_first_offered_format() {
+        let pw::spa::pod::Value::Choice(pw::spa::pod::ChoiceValue::Id(choice)) =
+            offered_video_formats()
+        else {
+            panic!("expected an Id choice");
+        };
+        let pw::spa::utils::ChoiceEnum::Enum {
+            default,
+            alternatives,
+        } = choice.1
+        else {
+            panic!("expected an enum choice");
+        };
+        let offered: Vec<u32> = std::iter::once(default)
+            .chain(alternatives)
+            .map(|id| id.0)
+            .collect();
+        let expected: Vec<u32> = OFFERED_VIDEO_FORMATS.iter().map(|f| f.as_raw()).collect();
+        assert_eq!(offered, expected);
     }
 
     #[test]
