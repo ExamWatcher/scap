@@ -104,8 +104,7 @@ unsafe fn get_timestamp(buffer: *mut spa_buffer) -> i64 {
     }
 }
 
-/// Copies the first data plane of a dequeued PipeWire buffer into a video
-/// [`Frame`] of the negotiated `format`.
+/// Copies the first data plane out of a dequeued PipeWire buffer.
 ///
 /// Returns `None` when there is no buffer (out of buffers), the buffer has no
 /// `spa_buffer`, or it carries no data planes.
@@ -114,10 +113,7 @@ unsafe fn get_timestamp(buffer: *mut spa_buffer) -> i64 {
 /// `buffer` must be null or point to a valid `pw_buffer` whose `spa_buffer`
 /// (if non-null) and first `spa_data` (if `n_datas > 0`) are valid, with
 /// `data` readable for `maxsize` bytes.
-unsafe fn frame_from_buffer(
-    buffer: *mut pw::sys::pw_buffer,
-    format: spa::param::video::VideoInfoRaw,
-) -> Option<Frame> {
+unsafe fn read_first_plane(buffer: *mut pw::sys::pw_buffer) -> Option<Vec<u8>> {
     if buffer.is_null() {
         eprintln!("Out of buffers");
         return None;
@@ -132,7 +128,6 @@ unsafe fn frame_from_buffer(
     if n_datas < 1 {
         return None;
     }
-    let frame_size = format.size();
     let frame_data: Vec<u8> = unsafe {
         std::slice::from_raw_parts(
             (*(*buffer).datas).data as *mut u8,
@@ -141,13 +136,20 @@ unsafe fn frame_from_buffer(
         .to_vec()
     };
 
+    // `timestamp` is not wired up yet; see `video_frame`.
+    let _ = timestamp; // suppress "unused" warning until we wire pts elsewhere
+    Some(frame_data)
+}
+
+/// Wraps a copied buffer in the video frame type of the negotiated `format`.
+fn video_frame(format: spa::param::video::VideoInfoRaw, frame_data: Vec<u8>) -> Frame {
+    let frame_size = format.size();
     // `timestamp` (from spa_meta_header.pts) is a PipeWire monotonic
     // nanosecond count since an arbitrary reference — not wall-clock.
     // display_time's SystemTime contract is wall-clock, so we use
     // SystemTime::now() here (matches what the macOS and Windows
     // engines do today).  Relative frame ordering survives via
     // channel-send order; sub-millisecond buffer timing is lost.
-    let _ = timestamp; // suppress "unused" warning until we wire pts elsewhere
     let display_time = SystemTime::now();
     let width = frame_size.width as i32;
     let height = frame_size.height as i32;
@@ -179,15 +181,15 @@ unsafe fn frame_from_buffer(
         }),
         _ => panic!("Unsupported frame format received"),
     };
-    Some(Frame::Video(frame))
+    Frame::Video(frame)
 }
 
 fn process_callback(stream: &Stream, user_data: &mut ListenerUserData) {
     let buffer = unsafe { stream.dequeue_raw_buffer() };
     // SAFETY: `buffer` comes straight from `dequeue_raw_buffer` and is only
     // handed back to the stream after we are done reading it.
-    if let Some(frame) = unsafe { frame_from_buffer(buffer, user_data.format) } {
-        if let Err(e) = user_data.tx.send(frame) {
+    if let Some(data) = unsafe { read_first_plane(buffer) } {
+        if let Err(e) = user_data.tx.send(video_frame(user_data.format, data)) {
             eprintln!("{e}");
         }
     }
@@ -548,8 +550,8 @@ mod tests {
             VideoFormat::BGRx,
         ] {
             let mut buf = FakeBuffer::new(&bytes, 1);
-            let frame = unsafe { frame_from_buffer(&mut buf.pw, video_info(format, 2, 2)) };
-            let Some(Frame::Video(video)) = frame else {
+            let data = unsafe { read_first_plane(&mut buf.pw) }.expect("buffer has a data plane");
+            let Frame::Video(video) = video_frame(video_info(format, 2, 2), data) else {
                 panic!("{format:?}: expected a video frame");
             };
             let (variant, width, height, data) = match &video {
@@ -567,16 +569,15 @@ mod tests {
 
     #[test]
     fn missing_buffer_or_data_planes_yield_no_frame() {
-        let info = video_info(VideoFormat::BGRx, 2, 2);
         unsafe {
-            assert!(frame_from_buffer(std::ptr::null_mut(), info).is_none());
+            assert!(read_first_plane(std::ptr::null_mut()).is_none());
 
             let mut no_spa = FakeBuffer::new(&[1, 2, 3, 4], 1);
             no_spa.pw.buffer = std::ptr::null_mut();
-            assert!(frame_from_buffer(&mut no_spa.pw, info).is_none());
+            assert!(read_first_plane(&mut no_spa.pw).is_none());
 
             let mut no_planes = FakeBuffer::new(&[1, 2, 3, 4], 0);
-            assert!(frame_from_buffer(&mut no_planes.pw, info).is_none());
+            assert!(read_first_plane(&mut no_planes.pw).is_none());
         }
     }
 }
