@@ -182,3 +182,58 @@ pub struct RawCapturer<'a> {
     #[allow(dead_code)]
     capturer: &'a Capturer,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolution_scales_height_by_aspect_ratio() {
+        let cases = [
+            (Resolution::_480p, [640, 360]),
+            (Resolution::_720p, [1280, 720]),
+            (Resolution::_1080p, [1920, 1080]),
+            (Resolution::_1440p, [2560, 1440]),
+            (Resolution::_2160p, [3840, 2160]),
+            (Resolution::_4320p, [7680, 4320]),
+        ];
+        for (resolution, expected) in cases {
+            assert_eq!(resolution.value(16.0 / 9.0), expected, "{resolution:?}");
+        }
+        // Height is rounded down.
+        assert_eq!(Resolution::_480p.value(1.5), [640, 426]);
+        assert_eq!(Resolution::_1080p.value(4.0 / 3.0), [1920, 1440]);
+    }
+
+    #[test]
+    #[should_panic(expected = "Captured")]
+    fn captured_resolution_has_no_fixed_value() {
+        Resolution::Captured.value(16.0 / 9.0);
+    }
+
+    #[test]
+    fn build_errors_describe_the_failure() {
+        assert_eq!(
+            CapturerBuildError::NotSupported.to_string(),
+            "Screen capturing is not supported"
+        );
+        assert_eq!(
+            CapturerBuildError::PermissionNotGranted.to_string(),
+            "Permission to capture the screen is not granted"
+        );
+        assert_eq!(
+            CapturerBuildError::Engine(String::from("stream refused")).to_string(),
+            "Capture engine error: stream refused"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_output_frame_size_is_unknown_before_negotiation() {
+        let options = Options {
+            output_resolution: Resolution::_1080p,
+            ..Default::default()
+        };
+        assert_eq!(get_output_frame_size(&options), [0, 0]);
+    }
+}

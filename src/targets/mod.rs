@@ -97,3 +97,17 @@ pub fn get_target_dimensions(target: &Target) -> (u64, u64) {
     #[cfg(target_os = "linux")]
     unreachable!();
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linux_targets_are_unscaled() {
+        let display = Target::Display(Display {
+            id: 0,
+            title: String::from("Portal"),
+        });
+        assert_eq!(get_scale_factor(&display), 1.0);
+    }
+}

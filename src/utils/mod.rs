@@ -44,3 +44,17 @@ pub fn is_supported() -> bool {
     #[cfg(target_os = "linux")]
     return linux::is_supported();
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    // Linux has no capture permission gate: access is granted per session
+    // through the ScreenCast portal dialog.
+    #[test]
+    fn linux_is_supported_and_needs_no_permission_prompt() {
+        assert!(is_supported());
+        assert!(has_permission());
+        assert!(request_permission());
+    }
+}
