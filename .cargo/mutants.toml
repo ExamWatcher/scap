@@ -1,0 +1,27 @@
+# cargo-mutants configuration.
+#
+# Everything excluded here can only be observed with a live capture session
+# (a display server, the xdg-desktop-portal ScreenCast service and a PipeWire
+# daemon on Linux; ScreenCaptureKit / Windows.Graphics.Capture elsewhere),
+# which unit tests do not have. Pure logic from these paths has been factored
+# out into tested helpers; what remains is thin plumbing.
+
+# Demo binary: drives a real capture end to end.
+exclude_globs = ["src/main.rs"]
+
+exclude_re = [
+    # Capturer/Engine operate on an engine that only exists once a capture
+    # session was created by the OS.
+    "delete ! in Capturer::build",
+    "replace Capturer::(start_capture|stop_capture|try_next_frame|get_output_frame_size) ",
+    "replace Engine::(start|stop|get_output_frame_size|process_channel_item) ",
+    # Linux: PipeWire main loop and stream callbacks need a PipeWire daemon
+    # and a portal-provided node.
+    "replace process_callback with",
+    "pipewire_capturer",
+    "replace LinuxCapturer::(start_capture|stop_capture) ",
+    # Linux: generated D-Bus proxy calls and request/response handling need
+    # the xdg-desktop-portal service on a session bus.
+    "impl OrgFreedesktopPortal(ScreenCast|Request) for blocking::Proxy",
+    "replace ScreenCastPortal<'a>::(handle_req_response|create_session|select_sources) ",
+]
