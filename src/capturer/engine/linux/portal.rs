@@ -246,37 +246,6 @@ impl<'a> ScreenCastPortal<'a> {
         }
     }
 
-    fn create_session_args(&self) -> arg::PropMap {
-        let mut map = arg::PropMap::new();
-        map.insert(
-            String::from("handle_token"),
-            Variant(Box::new(self.token.clone())),
-        );
-        map.insert(
-            String::from("session_handle_token"),
-            Variant(Box::new(self.token.clone())),
-        );
-        map
-    }
-
-    fn select_sources_args(&self) -> Result<arg::PropMap, dbus::Error> {
-        let mut map = arg::PropMap::new();
-        map.insert(
-            String::from("handle_token"),
-            Variant(Box::new(self.token.clone())),
-        );
-        map.insert(
-            String::from("types"),
-            Variant(Box::new(self.proxy.available_source_types()?)),
-        );
-        map.insert(String::from("multiple"), Variant(Box::new(false)));
-        map.insert(
-            String::from("cursor_mode"),
-            Variant(Box::new(self.cursor_mode)),
-        );
-        Ok(map)
-    }
-
     fn handle_req_response(
         connection: &Connection,
         path: dbus::Path<'static>,
@@ -314,7 +283,9 @@ impl<'a> ScreenCastPortal<'a> {
     }
 
     fn create_session(&self) -> Result<dbus::Path<'_>, LinCapError> {
-        let request_handle = self.proxy.create_session(self.create_session_args())?;
+        let request_handle = self
+            .proxy
+            .create_session(create_session_args(&self.token))?;
 
         let response = Arc::new(Mutex::new(None));
         let response_clone = Arc::clone(&response);
@@ -353,9 +324,14 @@ impl<'a> ScreenCastPortal<'a> {
     }
 
     fn select_sources(&self, session_handle: dbus::Path) -> Result<(), LinCapError> {
-        let request_handle = self
-            .proxy
-            .select_sources(session_handle, self.select_sources_args()?)?;
+        let request_handle = self.proxy.select_sources(
+            session_handle,
+            select_sources_args(
+                &self.token,
+                self.proxy.available_source_types()?,
+                self.cursor_mode,
+            ),
+        )?;
 
         let response = Arc::new(Mutex::new(None));
         let response_clone = Arc::clone(&response);
@@ -414,15 +390,154 @@ impl<'a> ScreenCastPortal<'a> {
 
     pub fn show_cursor(mut self, mode: bool) -> Result<Self, LinCapError> {
         let available_modes = self.proxy.available_cursor_modes()?;
-        if mode && available_modes & 2 == 2 {
-            self.cursor_mode = 2;
-            return Ok(self);
-        }
-        if !mode && available_modes & 1 == 1 {
-            self.cursor_mode = 1;
-            return Ok(self);
-        }
+        self.cursor_mode = cursor_mode_for(mode, available_modes)
+            .ok_or_else(|| LinCapError::new("Unsupported cursor mode".to_string()))?;
+        Ok(self)
+    }
+}
 
-        Err(LinCapError::new("Unsupported cursor mode".to_string()))
+/// Options for `ScreenCast.CreateSession`.
+fn create_session_args(token: &str) -> arg::PropMap {
+    let mut map = arg::PropMap::new();
+    map.insert(
+        String::from("handle_token"),
+        Variant(Box::new(token.to_owned())),
+    );
+    map.insert(
+        String::from("session_handle_token"),
+        Variant(Box::new(token.to_owned())),
+    );
+    map
+}
+
+/// Options for `ScreenCast.SelectSources`: a single source of any of the
+/// `source_types` the portal offers, captured with `cursor_mode`.
+fn select_sources_args(token: &str, source_types: u32, cursor_mode: u32) -> arg::PropMap {
+    let mut map = arg::PropMap::new();
+    map.insert(
+        String::from("handle_token"),
+        Variant(Box::new(token.to_owned())),
+    );
+    map.insert(String::from("types"), Variant(Box::new(source_types)));
+    map.insert(String::from("multiple"), Variant(Box::new(false)));
+    map.insert(String::from("cursor_mode"), Variant(Box::new(cursor_mode)));
+    map
+}
+
+/// Portal cursor mode bit for showing the cursor (`Embedded`) or hiding it
+/// (`Hidden`), or `None` if the portal does not offer it in `available_modes`.
+fn cursor_mode_for(show_cursor: bool, available_modes: u32) -> Option<u32> {
+    const HIDDEN: u32 = 1;
+    const EMBEDDED: u32 = 2;
+    let wanted = if show_cursor { EMBEDDED } else { HIDDEN };
+    (available_modes & wanted == wanted).then_some(wanted)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use dbus::{arg::ReadAll, Message};
+
+    use super::*;
+
+    fn prop<'m>(map: &'m PropMap, key: &str) -> &'m Variant<Box<dyn RefArg>> {
+        map.get(key)
+            .unwrap_or_else(|| panic!("missing option {key:?}"))
+    }
+
+    #[test]
+    fn create_session_args_use_token_for_request_and_session() {
+        let args = create_session_args("scap_42");
+        assert_eq!(args.len(), 2);
+        assert_eq!(prop(&args, "handle_token").0.as_str(), Some("scap_42"));
+        assert_eq!(
+            prop(&args, "session_handle_token").0.as_str(),
+            Some("scap_42")
+        );
+    }
+
+    #[test]
+    fn select_sources_args_request_one_source_with_cursor_mode() {
+        let args = select_sources_args("scap_7", 3, 2);
+        assert_eq!(args.len(), 4);
+        assert_eq!(prop(&args, "handle_token").0.as_str(), Some("scap_7"));
+        assert_eq!(prop(&args, "types").0.as_u64(), Some(3));
+        assert_eq!(prop(&args, "cursor_mode").0.as_u64(), Some(2));
+        let multiple = prop(&args, "multiple").0.as_any().downcast_ref::<bool>();
+        assert_eq!(multiple, Some(&false));
+    }
+
+    #[test]
+    fn cursor_mode_follows_request_and_portal_support() {
+        // Bits: 1 = hidden, 2 = embedded, 4 = metadata.
+        assert_eq!(cursor_mode_for(true, 2), Some(2));
+        assert_eq!(cursor_mode_for(true, 1 | 2 | 4), Some(2));
+        assert_eq!(cursor_mode_for(false, 1), Some(1));
+        assert_eq!(cursor_mode_for(false, 1 | 2 | 4), Some(1));
+
+        assert_eq!(cursor_mode_for(true, 1), None);
+        assert_eq!(cursor_mode_for(true, 1 | 4), None);
+        assert_eq!(cursor_mode_for(false, 2), None);
+        assert_eq!(cursor_mode_for(false, 2 | 4), None);
+        assert_eq!(cursor_mode_for(true, 0), None);
+        assert_eq!(cursor_mode_for(false, 0), None);
+    }
+
+    /// Builds the `streams` result of `ScreenCast.Start` (`a(ua{sv})`) as it
+    /// arrives over D-Bus.
+    fn streams_variant(node_ids: &[u32]) -> Variant<Box<dyn RefArg>> {
+        let streams: Vec<(u32, HashMap<String, Variant<i32>>)> = node_ids
+            .iter()
+            .map(|&id| {
+                (
+                    id,
+                    HashMap::from([(String::from("source_type"), Variant(1))]),
+                )
+            })
+            .collect();
+        let msg = Message::new_signal("/", "org.example.Test", "Streams")
+            .unwrap()
+            .append1(Variant(streams));
+        msg.read1().unwrap()
+    }
+
+    #[test]
+    fn stream_takes_pipewire_node_id_from_first_stream() {
+        let stream = Stream::from_dbus(&streams_variant(&[57, 99])).unwrap();
+        assert_eq!(stream.pw_node_id(), 57);
+    }
+
+    #[test]
+    fn stream_is_none_when_portal_returned_no_streams() {
+        assert!(Stream::from_dbus(&streams_variant(&[])).is_none());
+    }
+
+    #[test]
+    fn request_response_survives_a_dbus_round_trip() {
+        let mut results = PropMap::new();
+        results.insert(
+            String::from("session_handle"),
+            Variant(Box::new(String::from(
+                "/org/freedesktop/portal/desktop/session/1/scap_1",
+            ))),
+        );
+        let sent = OrgFreedesktopPortalRequestResponse {
+            response: 2,
+            results,
+        };
+        let mut msg =
+            Message::new_signal("/", "org.freedesktop.portal.Request", "Response").unwrap();
+        msg.append_all(sent);
+
+        let received = OrgFreedesktopPortalRequestResponse::read(&mut msg.iter_init()).unwrap();
+        assert_eq!(received.response, 2);
+        assert_eq!(
+            received
+                .results
+                .get("session_handle")
+                .and_then(|v| v.0.as_str()),
+            Some("/org/freedesktop/portal/desktop/session/1/scap_1")
+        );
     }
 }

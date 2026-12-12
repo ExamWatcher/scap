@@ -48,12 +48,9 @@ struct ListenerUserData {
     pub format: spa::param::video::VideoInfoRaw,
 }
 
-fn param_changed_callback(
-    _stream: &Stream,
-    user_data: &mut ListenerUserData,
-    id: u32,
-    param: Option<&Pod>,
-) {
+/// Records the negotiated video format when PipeWire reports a raw video
+/// `Format` param. Other params and non-raw-video formats are ignored.
+fn on_param_changed(user_data: &mut ListenerUserData, id: u32, param: Option<&Pod>) {
     let Some(param) = param else {
         return;
     };
@@ -76,12 +73,8 @@ fn param_changed_callback(
         .expect("Failed to parse format parameter");
 }
 
-fn state_changed_callback(
-    _stream: &Stream,
-    _user_data: &mut ListenerUserData,
-    _old: StreamState,
-    new: StreamState,
-) {
+/// Flags the capture loop to exit when the stream enters the error state.
+fn on_state_changed(new: &StreamState) {
     if let StreamState::Error(e) = new {
         eprintln!("pipewire: State changed to error({e})");
         STREAM_STATE_CHANGED_TO_ERROR.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -111,70 +104,92 @@ unsafe fn get_timestamp(buffer: *mut spa_buffer) -> i64 {
     }
 }
 
+/// Copies the first data plane of a dequeued PipeWire buffer into a video
+/// [`Frame`] of the negotiated `format`.
+///
+/// Returns `None` when there is no buffer (out of buffers), the buffer has no
+/// `spa_buffer`, or it carries no data planes.
+///
+/// # Safety
+/// `buffer` must be null or point to a valid `pw_buffer` whose `spa_buffer`
+/// (if non-null) and first `spa_data` (if `n_datas > 0`) are valid, with
+/// `data` readable for `maxsize` bytes.
+unsafe fn frame_from_buffer(
+    buffer: *mut pw::sys::pw_buffer,
+    format: spa::param::video::VideoInfoRaw,
+) -> Option<Frame> {
+    if buffer.is_null() {
+        eprintln!("Out of buffers");
+        return None;
+    }
+    let buffer = unsafe { (*buffer).buffer };
+    if buffer.is_null() {
+        return None;
+    }
+    let timestamp = unsafe { get_timestamp(buffer) };
+
+    let n_datas = unsafe { (*buffer).n_datas };
+    if n_datas < 1 {
+        return None;
+    }
+    let frame_size = format.size();
+    let frame_data: Vec<u8> = unsafe {
+        std::slice::from_raw_parts(
+            (*(*buffer).datas).data as *mut u8,
+            (*(*buffer).datas).maxsize as usize,
+        )
+        .to_vec()
+    };
+
+    // `timestamp` (from spa_meta_header.pts) is a PipeWire monotonic
+    // nanosecond count since an arbitrary reference — not wall-clock.
+    // display_time's SystemTime contract is wall-clock, so we use
+    // SystemTime::now() here (matches what the macOS and Windows
+    // engines do today).  Relative frame ordering survives via
+    // channel-send order; sub-millisecond buffer timing is lost.
+    let _ = timestamp; // suppress "unused" warning until we wire pts elsewhere
+    let display_time = SystemTime::now();
+    let width = frame_size.width as i32;
+    let height = frame_size.height as i32;
+
+    let frame = match format.format() {
+        VideoFormat::RGBx => VideoFrame::RGBx(RGBxFrame {
+            display_time,
+            width,
+            height,
+            data: frame_data,
+        }),
+        VideoFormat::RGB => VideoFrame::RGB(RGBFrame {
+            display_time,
+            width,
+            height,
+            data: frame_data,
+        }),
+        VideoFormat::xBGR => VideoFrame::XBGR(XBGRFrame {
+            display_time,
+            width,
+            height,
+            data: frame_data,
+        }),
+        VideoFormat::BGRx => VideoFrame::BGRx(BGRxFrame {
+            display_time,
+            width,
+            height,
+            data: frame_data,
+        }),
+        _ => panic!("Unsupported frame format received"),
+    };
+    Some(Frame::Video(frame))
+}
+
 fn process_callback(stream: &Stream, user_data: &mut ListenerUserData) {
     let buffer = unsafe { stream.dequeue_raw_buffer() };
-    if !buffer.is_null() {
-        'outside: {
-            let buffer = unsafe { (*buffer).buffer };
-            if buffer.is_null() {
-                break 'outside;
-            }
-            let timestamp = unsafe { get_timestamp(buffer) };
-
-            let n_datas = unsafe { (*buffer).n_datas };
-            if n_datas < 1 {
-                return;
-            }
-            let frame_size = user_data.format.size();
-            let frame_data: Vec<u8> = unsafe {
-                std::slice::from_raw_parts(
-                    (*(*buffer).datas).data as *mut u8,
-                    (*(*buffer).datas).maxsize as usize,
-                )
-                .to_vec()
-            };
-
-            // `timestamp` (from spa_meta_header.pts) is a PipeWire monotonic
-            // nanosecond count since an arbitrary reference — not wall-clock.
-            // display_time's SystemTime contract is wall-clock, so we use
-            // SystemTime::now() here (matches what the macOS and Windows
-            // engines do today).  Relative frame ordering survives via
-            // channel-send order; sub-millisecond buffer timing is lost.
-            let _ = timestamp; // suppress "unused" warning until we wire pts elsewhere
-            let display_time = SystemTime::now();
-
-            if let Err(e) = match user_data.format.format() {
-                VideoFormat::RGBx => user_data.tx.send(Frame::Video(VideoFrame::RGBx(RGBxFrame {
-                    display_time,
-                    width: frame_size.width as i32,
-                    height: frame_size.height as i32,
-                    data: frame_data,
-                }))),
-                VideoFormat::RGB => user_data.tx.send(Frame::Video(VideoFrame::RGB(RGBFrame {
-                    display_time,
-                    width: frame_size.width as i32,
-                    height: frame_size.height as i32,
-                    data: frame_data,
-                }))),
-                VideoFormat::xBGR => user_data.tx.send(Frame::Video(VideoFrame::XBGR(XBGRFrame {
-                    display_time,
-                    width: frame_size.width as i32,
-                    height: frame_size.height as i32,
-                    data: frame_data,
-                }))),
-                VideoFormat::BGRx => user_data.tx.send(Frame::Video(VideoFrame::BGRx(BGRxFrame {
-                    display_time,
-                    width: frame_size.width as i32,
-                    height: frame_size.height as i32,
-                    data: frame_data,
-                }))),
-                _ => panic!("Unsupported frame format received"),
-            } {
-                eprintln!("{e}");
-            }
+    // SAFETY: `buffer` comes straight from `dequeue_raw_buffer` and is only
+    // handed back to the stream after we are done reading it.
+    if let Some(frame) = unsafe { frame_from_buffer(buffer, user_data.format) } {
+        if let Err(e) = user_data.tx.send(frame) {
+            eprintln!("{e}");
         }
-    } else {
-        eprintln!("Out of buffers");
     }
 
     unsafe { stream.queue_raw_buffer(buffer) };
@@ -208,8 +223,8 @@ fn pipewire_capturer(
 
     let _listener = stream
         .add_local_listener_with_user_data(user_data.clone())
-        .state_changed(state_changed_callback)
-        .param_changed(param_changed_callback)
+        .state_changed(|_stream, _user_data, _old, new| on_state_changed(&new))
+        .param_changed(|_stream, user_data, id, param| on_param_changed(user_data, id, param))
         .process(process_callback)
         .register()?;
 
@@ -374,4 +389,194 @@ impl LinuxCapturer {
 
 pub fn create_capturer(options: &Options, tx: mpsc::Sender<Frame>) -> LinuxCapturer {
     LinuxCapturer::new(options, tx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pw::spa::{
+        param::{format::FormatProperties, video::VideoInfoRaw},
+        pod::{serialize::PodSerializer, Value},
+        utils::Rectangle,
+    };
+
+    fn user_data() -> ListenerUserData {
+        let (tx, _rx) = mpsc::channel();
+        ListenerUserData {
+            tx,
+            format: VideoInfoRaw::new(),
+        }
+    }
+
+    fn serialize(obj: pw::spa::pod::Object) -> Vec<u8> {
+        PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &Value::Object(obj))
+            .unwrap()
+            .0
+            .into_inner()
+    }
+
+    fn raw_video_format_pod(format: VideoFormat, width: u32, height: u32) -> Vec<u8> {
+        serialize(pw::spa::pod::object!(
+            SpaTypes::ObjectParamFormat,
+            ParamType::Format,
+            pw::spa::pod::property!(FormatProperties::MediaType, Id, MediaType::Video),
+            pw::spa::pod::property!(FormatProperties::MediaSubtype, Id, MediaSubtype::Raw),
+            pw::spa::pod::property!(FormatProperties::VideoFormat, Id, format),
+            pw::spa::pod::property!(
+                FormatProperties::VideoSize,
+                Rectangle,
+                Rectangle { width, height }
+            ),
+        ))
+    }
+
+    fn format_pod(media_type: MediaType, media_subtype: MediaSubtype) -> Vec<u8> {
+        serialize(pw::spa::pod::object!(
+            SpaTypes::ObjectParamFormat,
+            ParamType::Format,
+            pw::spa::pod::property!(FormatProperties::MediaType, Id, media_type),
+            pw::spa::pod::property!(FormatProperties::MediaSubtype, Id, media_subtype),
+            // Video fields are present so that parsing this pod by mistake would
+            // visibly change the recorded format.
+            pw::spa::pod::property!(FormatProperties::VideoFormat, Id, VideoFormat::BGRx),
+            pw::spa::pod::property!(
+                FormatProperties::VideoSize,
+                Rectangle,
+                Rectangle {
+                    width: 640,
+                    height: 480
+                }
+            ),
+        ))
+    }
+
+    #[test]
+    fn param_changed_records_negotiated_raw_video_format() {
+        let mut ud = user_data();
+        let bytes = raw_video_format_pod(VideoFormat::BGRx, 640, 480);
+        let pod = Pod::from_bytes(&bytes).unwrap();
+
+        on_param_changed(&mut ud, ParamType::Format.as_raw(), Some(pod));
+
+        assert_eq!(ud.format.format(), VideoFormat::BGRx);
+        assert_eq!(ud.format.size().width, 640);
+        assert_eq!(ud.format.size().height, 480);
+    }
+
+    #[test]
+    fn param_changed_ignores_missing_and_non_format_params() {
+        let mut ud = user_data();
+        let bytes = raw_video_format_pod(VideoFormat::BGRx, 640, 480);
+        let pod = Pod::from_bytes(&bytes).unwrap();
+
+        on_param_changed(&mut ud, ParamType::Format.as_raw(), None);
+        on_param_changed(&mut ud, ParamType::Meta.as_raw(), Some(pod));
+
+        assert_eq!(ud.format.size().width, 0);
+        assert_eq!(ud.format.format(), VideoFormat::Unknown);
+    }
+
+    #[test]
+    fn param_changed_ignores_formats_that_are_not_raw_video() {
+        let mut ud = user_data();
+        for (media_type, media_subtype) in [
+            (MediaType::Audio, MediaSubtype::Raw),
+            (MediaType::Video, MediaSubtype::H264),
+        ] {
+            let bytes = format_pod(media_type, media_subtype);
+            let pod = Pod::from_bytes(&bytes).unwrap();
+            on_param_changed(&mut ud, ParamType::Format.as_raw(), Some(pod));
+        }
+        assert_eq!(ud.format.format(), VideoFormat::Unknown);
+    }
+
+    #[test]
+    fn stream_error_state_flags_the_capture_loop_to_exit() {
+        STREAM_STATE_CHANGED_TO_ERROR.store(false, std::sync::atomic::Ordering::Relaxed);
+        on_state_changed(&StreamState::Streaming);
+        assert!(!STREAM_STATE_CHANGED_TO_ERROR.load(std::sync::atomic::Ordering::Relaxed));
+
+        on_state_changed(&StreamState::Error("boom".into()));
+        assert!(STREAM_STATE_CHANGED_TO_ERROR.load(std::sync::atomic::Ordering::Relaxed));
+        STREAM_STATE_CHANGED_TO_ERROR.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Owns a fake dequeued PipeWire buffer with a single data plane.
+    struct FakeBuffer {
+        pw: pw::sys::pw_buffer,
+        spa: spa_buffer,
+        data: spa::sys::spa_data,
+        bytes: Vec<u8>,
+    }
+
+    impl FakeBuffer {
+        fn new(bytes: &[u8], n_datas: u32) -> Box<Self> {
+            // SAFETY: these are plain C structs for which all-zero is valid.
+            let mut b = Box::new(unsafe {
+                FakeBuffer {
+                    pw: std::mem::zeroed(),
+                    spa: std::mem::zeroed(),
+                    data: std::mem::zeroed(),
+                    bytes: bytes.to_vec(),
+                }
+            });
+            b.data.data = b.bytes.as_mut_ptr().cast();
+            b.data.maxsize = b.bytes.len() as u32;
+            b.spa.n_datas = n_datas;
+            // `datas` stays valid even when `n_datas` is 0 so that reading it
+            // by mistake yields a frame instead of a crash.
+            b.spa.datas = &mut b.data;
+            b.pw.buffer = &mut b.spa;
+            b
+        }
+    }
+
+    fn video_info(format: VideoFormat, width: u32, height: u32) -> VideoInfoRaw {
+        let mut info = VideoInfoRaw::new();
+        info.set_format(format);
+        info.set_size(Rectangle { width, height });
+        info
+    }
+
+    #[test]
+    fn buffer_is_copied_into_frame_of_negotiated_format() {
+        let bytes: Vec<u8> = (0..16).collect();
+        for format in [
+            VideoFormat::RGBx,
+            VideoFormat::RGB,
+            VideoFormat::xBGR,
+            VideoFormat::BGRx,
+        ] {
+            let mut buf = FakeBuffer::new(&bytes, 1);
+            let frame = unsafe { frame_from_buffer(&mut buf.pw, video_info(format, 2, 2)) };
+            let Some(Frame::Video(video)) = frame else {
+                panic!("{format:?}: expected a video frame");
+            };
+            let (variant, width, height, data) = match &video {
+                VideoFrame::RGBx(f) => (VideoFormat::RGBx, f.width, f.height, &f.data),
+                VideoFrame::RGB(f) => (VideoFormat::RGB, f.width, f.height, &f.data),
+                VideoFrame::XBGR(f) => (VideoFormat::xBGR, f.width, f.height, &f.data),
+                VideoFrame::BGRx(f) => (VideoFormat::BGRx, f.width, f.height, &f.data),
+                _ => panic!("{format:?}: unexpected frame variant"),
+            };
+            assert_eq!(variant, format);
+            assert_eq!((width, height), (2, 2), "{format:?}");
+            assert_eq!(data, &bytes, "{format:?}");
+        }
+    }
+
+    #[test]
+    fn missing_buffer_or_data_planes_yield_no_frame() {
+        let info = video_info(VideoFormat::BGRx, 2, 2);
+        unsafe {
+            assert!(frame_from_buffer(std::ptr::null_mut(), info).is_none());
+
+            let mut no_spa = FakeBuffer::new(&[1, 2, 3, 4], 1);
+            no_spa.pw.buffer = std::ptr::null_mut();
+            assert!(frame_from_buffer(&mut no_spa.pw, info).is_none());
+
+            let mut no_planes = FakeBuffer::new(&[1, 2, 3, 4], 0);
+            assert!(frame_from_buffer(&mut no_planes.pw, info).is_none());
+        }
+    }
 }
