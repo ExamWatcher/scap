@@ -88,7 +88,7 @@ Native macOS keys separate each architecture and include Rust, active Apple SDK,
 manifest/lockfile/script fingerprints and commit, with incremental restore keys.
 Linux additionally caches xwin SDK/CRT downloads. Each Linux job runs on its own
 disposable VM, so the toolchain image is shared through GHCR
-(ghcr.io/examwatcher/<repo>/rust-ci), tagged by the Dockerfile and the
+(ghcr.io/examwatcher/rust-ci-<repo>), tagged by the Dockerfile and the
 rustlang/rust:nightly-trixie-slim digest; the prepare job builds and pushes it only when that tag
 is missing.
 Only the selected build caches are saved, never source copies or PAT helpers.

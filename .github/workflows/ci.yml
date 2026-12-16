@@ -50,7 +50,8 @@ jobs:
           manifest=$(docker manifest inspect rustlang/rust:nightly-trixie-slim)
           base=$(sha256sum <<< "$manifest" | cut -c1-16)
           toolchain="${RECIPE:0:16}-$base"
-          image="ghcr.io/${GITHUB_REPOSITORY,,}/rust-ci:$toolchain"
+          repo=${GITHUB_REPOSITORY,,}
+          image="ghcr.io/${repo%%/*}/rust-ci-${repo#*/}:$toolchain"
           if docker manifest inspect "$image" > /dev/null 2>&1; then
             echo "Reusing $image"
           else
