@@ -18,33 +18,57 @@ jobs:
     name: Bootstrap cross-compilers
     runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
     outputs:
       image: ${{ steps.image.outputs.image }}
-      rust: ${{ steps.image.outputs.rust }}
+      toolchain: ${{ steps.image.outputs.toolchain }}
       cache: ${{ steps.image.outputs.cache }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Build cached toolchain image
+      # Every job runs on its own disposable VM, so the image cannot stay in a
+      # local Docker daemon: it is shared through GHCR. Its tag names the
+      # Dockerfile and the digest of the floating rust:slim-trixie base, so a
+      # new Rust stable release or a Dockerfile change builds a new image and
+      # anything else reuses the pushed one.
+      - name: Build or reuse the toolchain image
         id: image
         env:
-          IMAGE: ew-rust-ci:${{ github.run_id }}-${{ github.run_attempt }}
+          GHCR_TOKEN: ${{ github.token }}
+          RECIPE: ${{ hashFiles('.github/ci/Dockerfile') }}
           DEPS: >-
             ${{ hashFiles('.github/ci/Dockerfile',
             'Cargo.lock', 'Cargo.toml') }}
         run: |
-          docker build --pull --tag "$IMAGE" .github/ci
-          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
-          version=$(docker run --rm "$IMAGE" rustc --version | tr ' ' '-')
-          echo "rust=$version" >> "$GITHUB_OUTPUT"
-          echo "cache=$version-$DEPS" >> "$GITHUB_OUTPUT"
+          echo "$GHCR_TOKEN" |
+            docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          # Separate steps: `bash -e` has no pipefail, and a failed lookup must
+          # stop the job instead of hashing an error message.
+          manifest=$(docker manifest inspect rust:slim-trixie)
+          base=$(sha256sum <<< "$manifest" | cut -c1-16)
+          toolchain="${RECIPE:0:16}-$base"
+          image="ghcr.io/${GITHUB_REPOSITORY,,}/rust-ci:$toolchain"
+          if docker manifest inspect "$image" > /dev/null 2>&1; then
+            echo "Reusing $image"
+          else
+            docker build --pull --tag "$image" .github/ci
+            docker push "$image"
+          fi
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
+          echo "cache=$toolchain-$DEPS" >> "$GITHUB_OUTPUT"
 
   native:
     name: Format, lint, and Linux tests
     needs: prepare
     runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: read
     steps:
       - name: Configure cache directory
         env:
@@ -53,6 +77,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Log in to GHCR for the toolchain image
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GHCR_TOKEN" |
+            docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
       - name: Restore Cargo and native build caches
         uses: actions/cache@v4
         with:
@@ -64,7 +94,7 @@ jobs:
             rust-v1-native-${{ needs.prepare.outputs.cache }}-${{ github.sha }}
           restore-keys: |
             rust-v1-native-${{ needs.prepare.outputs.cache }}-
-            rust-v1-native-${{ needs.prepare.outputs.rust }}-
+            rust-v1-native-${{ needs.prepare.outputs.toolchain }}-
       - name: Check and test
         env:
           IMAGE: ${{ needs.prepare.outputs.image }}
@@ -84,6 +114,9 @@ jobs:
     needs: prepare
     runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: read
     strategy:
       fail-fast: false
       max-parallel: 2
@@ -103,6 +136,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Log in to GHCR for the toolchain image
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GHCR_TOKEN" |
+            docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
       - name: Restore Cargo, SDK, and target caches
         uses: actions/cache@v4
         with:
@@ -117,7 +156,7 @@ jobs:
             needs.prepare.outputs.cache }}-${{ github.sha }}
           restore-keys: |
             rust-v1-${{ matrix.target }}-${{ needs.prepare.outputs.cache }}-
-            rust-v1-${{ matrix.target }}-${{ needs.prepare.outputs.rust }}-
+            rust-v1-${{ matrix.target }}-${{ needs.prepare.outputs.toolchain }}-
       - name: Cross-compile library, binaries, and tests
         env:
           IMAGE: ${{ needs.prepare.outputs.image }}
@@ -198,22 +237,3 @@ jobs:
           TARGET: ${{ matrix.target }}
           CI_REPO_TOKEN: ${{ secrets.CI_REPO_TOKEN }}
         run: bash .github/ci/check-macos.sh "$TARGET"
-
-  cleanup:
-    name: Remove per-run containers and temporary files
-    if: always() && needs.prepare.result == 'success'
-    needs: [prepare, native, cross]
-    runs-on: [self-hosted, Linux, X64]
-    timeout-minutes: 5
-    steps:
-      # actions/cache post steps have saved successful builds by this point.
-      # Leave Docker's shared build layers intact for subsequent runs.
-      - name: Clean only this run's files and image tag
-        env:
-          IMAGE: ${{ needs.prepare.outputs.image }}
-          CACHE_PREFIX: >-
-            ${{ runner.temp }}/ew-rust-${{ github.run_id }}-${{
-            github.run_attempt }}-
-        run: |
-          rm -rf "${CACHE_PREFIX}"*
-          docker image rm "$IMAGE"
