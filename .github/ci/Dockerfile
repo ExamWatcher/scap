@@ -1,6 +1,7 @@
 # Linux and Windows compilation happens here, not on the Arch host.
 # macOS builds and platform tests use the native M2 runner, not this image.
-FROM rust:slim-trixie
+# Rust nightly, rebuilt daily by rust-lang on Debian 13 (trixie).
+FROM rustlang/rust:nightly-trixie-slim
 
 # Both architectures' native libraries are needed by scap's PipeWire/DBus
 # bindings. Keep host tools amd64; only target headers/libraries are arm64.

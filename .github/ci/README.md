@@ -80,8 +80,8 @@ scoped to its runner agent, repository, job role and target. Each runner agent
 executes one job at a time; paths stay stable across runs for Cargo cache reuse.
 Rustup never updates the login user's ~/.rustup or edits shell profiles. This prevents concurrent repository runners sharing a
 macOS account from corrupting one another's Rust components. A separate v4 cache
-restores private rustup/toolchains by target and stable-release date, following
-stable automatically without re-uploading identical toolchains every commit.
+restores private rustup/toolchains by target and nightly date, following
+nightly automatically without re-uploading identical toolchains every commit.
 
 `actions/cache@v4` caches Cargo registry/git downloads and compiled target output.
 Native macOS keys separate each architecture and include Rust, active Apple SDK,
@@ -89,7 +89,7 @@ manifest/lockfile/script fingerprints and commit, with incremental restore keys.
 Linux additionally caches xwin SDK/CRT downloads. Each Linux job runs on its own
 disposable VM, so the toolchain image is shared through GHCR
 (ghcr.io/examwatcher/<repo>/rust-ci), tagged by the Dockerfile and the
-rust:slim-trixie digest; the prepare job builds and pushes it only when that tag
+rustlang/rust:nightly-trixie-slim digest; the prepare job builds and pushes it only when that tag
 is missing.
 Only the selected build caches are saved, never source copies or PAT helpers.
 Tracked Cargo.lock files are enforced with --locked. Actions use version tags.

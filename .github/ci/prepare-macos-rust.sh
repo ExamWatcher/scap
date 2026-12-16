@@ -29,15 +29,15 @@ mkdir -p "$root/cargo/bin" "$root/rustup"
 } >> "$GITHUB_ENV"
 echo "$root/cargo/bin" >> "$GITHUB_PATH"
 
-# Cache the installed toolchain by the current stable distribution's release
-# date. This follows stable without uploading a duplicate toolchain per commit,
+# Cache the installed toolchain by the current nightly distribution's date. This
+# follows nightly without uploading a duplicate toolchain per commit,
 # and invalidates automatically when Rust publishes an update.
 curl --fail --location --retry 3 --silent --show-error \
-    https://static.rust-lang.org/dist/channel-rust-stable.toml \
-    --output "$root/stable.toml"
-release=$(awk -F '"' '/^date = / {print $2; exit}' "$root/stable.toml")
+    https://static.rust-lang.org/dist/channel-rust-nightly.toml \
+    --output "$root/nightly.toml"
+release=$(awk -F '"' '/^date = / {print $2; exit}' "$root/nightly.toml")
 case "$release" in
     [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;;
-    *) echo 'Cannot identify the current stable Rust distribution.' >&2; exit 1 ;;
+    *) echo 'Cannot identify the current nightly Rust distribution.' >&2; exit 1 ;;
 esac
 echo "release=$release" >> "$GITHUB_OUTPUT"
