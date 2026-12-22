@@ -1,27 +1,18 @@
-# cargo-mutants configuration.
-#
-# Everything excluded here can only be observed with a live capture session
-# (a display server, the xdg-desktop-portal ScreenCast service and a PipeWire
-# daemon on Linux; ScreenCaptureKit / Windows.Graphics.Capture elsewhere),
-# which unit tests do not have. Pure logic from these paths has been factored
-# out into tested helpers; what remains is thin plumbing.
-
-# Demo binary: drives a real capture end to end.
-exclude_globs = ["src/main.rs"]
+# cargo-mutants configuration. Each exclusion is a mutant no unit test can tell apart from the
+# original, with the reason it cannot.
 
 exclude_re = [
-    # Capturer/Engine operate on an engine that only exists once a capture
-    # session was created by the OS.
-    "delete ! in Capturer::build",
-    "replace Capturer::(start_capture|stop_capture|try_next_frame|get_output_frame_size) ",
-    "replace Engine::(start|stop|get_output_frame_size|process_channel_item) ",
-    # Linux: PipeWire main loop and stream callbacks need a PipeWire daemon
-    # and a portal-provided node.
-    "replace process_callback with",
-    "pipewire_capturer",
-    "replace LinuxCapturer::(start_capture|stop_capture) ",
-    # Linux: generated D-Bus proxy calls and request/response handling need
-    # the xdg-desktop-portal service on a session bus.
-    "impl OrgFreedesktopPortal(ScreenCast|Request) for blocking::Proxy",
-    "replace ScreenCastPortal<'a>::(handle_req_response|create_session|select_sources) ",
+    # The channel shuffles OR together bit fields that never overlap (and the opaque alpha byte),
+    # so `^` computes exactly what `|` does.
+    'frame/video\.rs:.*replace \| with \^ in (rgb_to_bgra|xbgr_to_bgra|bgrx_to_bgra|bgra_to_rgb)_word',
+    # `crop_rows_into`'s `dst.reserve(copy * height)`: a different reservation changes capacity,
+    # never contents.
+    'frame/video\.rs:294:22: replace \* with \+ in crop_rows_into',
+    # On Linux `get_output_frame_size` already answers `[0, 0]` (the portal negotiates the size).
+    'capturer/engine/mod\.rs:\d+:\d+: replace get_output_frame_size -> \[u32; 2\] with \[0; 2\]',
+    # Linux: these need a live session (the PipeWire daemon, or the xdg-desktop-portal on a session
+    # bus). Their pure parts are separate functions, which are tested and not excluded.
+    'engine/linux/mod\.rs:.* (in|replace) (process_callback|pipewire_capturer|LinuxCapturer::\w+)\b',
+    'engine/linux/portal\.rs:.*impl OrgFreedesktopPortalScreenCast for blocking::Proxy',
+    'engine/linux/portal\.rs:.*ScreenCastPortal<.a>::(available_source_types|handle_req_response|create_session|select_sources|start|create_stream)\b',
 ]

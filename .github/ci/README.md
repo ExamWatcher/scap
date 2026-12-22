@@ -19,22 +19,17 @@ Native Linux runs rustfmt, Clippy, default/all-feature tests and doctests.
 Windows uses cargo-xwin/clang-cl/lld-link and the Microsoft CRT/SDK, not MinGW.
 Cross-built Linux ARM64/Windows tests are linked but not executed.
 
-## The M2 runner
+## The macOS VMs
 
-Register an organization runner using the macOS ARM64 runner distribution, with
-the standard labels **self-hosted, macOS, ARM64**. Grant it repository access to
-**hwid, processor, browser-interface, scap and desktop**. picon/cli/API/web jobs
-do not need this runner. Jobs queue until a matching runner is online.
+macOS jobs run in disposable Intel macOS VMs on our own server, label
+**ci-examwatcher-macos-x64**; Linux jobs in its disposable Linux VMs, label
+**ci-examwatcher-x64**. The M2 laptop these jobs once used is gone.
 
-Install full Xcode (not just Command Line Tools: cidre invokes xcodebuild), select
-its Developer directory with xcode-select, accept its license, and finish Xcode's
-first-launch setup. Keep the active Xcode/SDK version under your control. Rust is
-installed by the workflow. The Mac does not need Docker, Zig or downloaded SDKs.
+Rust is installed by the workflow; Xcode is part of the VM image.
 
 Both Darwin architectures are built against Apple's native SDK. Only the host
-**aarch64-apple-darwin** tests and doctests execute. Intel tests are compiled and
-linked, not run: Rosetta is not assumed. This does not claim Intel runtime/CPUID
-coverage; that needs an Intel Mac or an explicitly managed Rosetta test lane.
+**x86_64-apple-darwin** tests and doctests execute. ARM64 tests are compiled and
+linked, not run: that needs an Apple Silicon Mac.
 
 Run locally from a repository root with:
 
@@ -80,18 +75,19 @@ scoped to its runner agent, repository, job role and target. Each runner agent
 executes one job at a time; paths stay stable across runs for Cargo cache reuse.
 Rustup never updates the login user's ~/.rustup or edits shell profiles. This prevents concurrent repository runners sharing a
 macOS account from corrupting one another's Rust components. A separate v4 cache
-restores private rustup/toolchains by target and stable-release date, following
-stable automatically without re-uploading identical toolchains every commit.
+restores private rustup/toolchains by target and nightly date, following
+nightly automatically without re-uploading identical toolchains every commit.
 
 `actions/cache@v4` caches Cargo registry/git downloads and compiled target output.
 Native macOS keys separate each architecture and include Rust, active Apple SDK,
 manifest/lockfile/script fingerprints and commit, with incremental restore keys.
-Linux additionally caches xwin SDK/CRT downloads and retains Docker build layers.
+Linux additionally caches xwin SDK/CRT downloads. Each Linux job runs on its own
+disposable VM, so each builds the toolchain image itself (a few minutes)
+instead of sharing it through a registry.
 Only the selected build caches are saved, never source copies or PAT helpers.
 Tracked Cargo.lock files are enforced with --locked. Actions use version tags.
 
-Fork pull requests are skipped on these persistent runners. Review outside code
+Fork pull requests are skipped. Review outside code
 and workflow changes before allowing it onto trusted branches. Never use
 pull_request_target to run fork code with secrets. Limit write access and runner
-repository access: the label guard is routing, not a sandbox. Keep the M2 online,
-on power, and awake during work; GUI tests additionally need a logged-in session.
+repository access: the label guard is routing, not a sandbox.

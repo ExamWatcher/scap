@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Linux: native X11 window and monitor capture (`x11rb`, no portal, no picker). `get_all_targets()` now returns real X11 windows and RandR monitors, and `Options::target` accepts a specific window, which is captured through XComposite so obscured or partly offscreen windows still yield their contents.
+- Linux on Wayland: window capture through the XDG desktop portal picker, requested with `Target::Window(Window::portal_window())`; `SelectSources` now asks for window sources instead of advertising every available type.
+- Linux on Wayland: window enumeration where the compositor exposes a toplevel protocol — `ext-foreign-toplevel-list-v1` (standard, preferred) or `zwlr-foreign-toplevel-management-v1` (wlroots) — behind the `wayland-enum` feature (on by default; `--no-default-features` drops the wayland crates and the `libwayland` build dependency). Mixed X11+Wayland target lists on an XWayland session.
+- Added `scap::enumeration()` and `scap::LinuxEnumeration` so callers can tell "no windows" from "this compositor cannot tell you", instead of inferring it from an empty list. `LinuxEnumeration::PortalOnly` is the documented fallback on compositors that expose no toplevel protocol (KWin today): enumeration is unavailable, capture still works through the portal picker.
+- Added `scap::LinuxBackend` (`X11` / `Portal`) and a `backend`/`raw_handle` field on Linux `Window`/`Display`, so the capture stack is decided from the target itself rather than from environment sniffing at capture time.
+- Added a CI pipeline that runs formatting, clippy, nextest and doc tests on Linux, Windows and macOS, plus an MSRV check and a dependency audit.
+- Added `examples/profile_frames.rs`, a display-free harness that measures the per-frame conversion and crop helpers (ms/frame and GB/s) with no capture permission, portal prompt or display attached.
+- Added optional [`hotpath`](https://hotpath.rs) profiling behind a `hotpath` feature: `#[hotpath::measure]` on the per-frame entry points of all three engines and on the bounded frame queue, plus `hotpath-alloc`/`hotpath-cpu` sub-features. `cargo run --release --example profile_frames --features hotpath,hotpath-alloc` prints a per-function timing, allocation and thread report. With the feature off the dependency is not compiled at all.
+- Added a CI job that compiles every target with the profiling feature enabled and runs the unprofiled harness, so the profiling path cannot rot silently.
+
+### Changed
+
+- Bumped the crate edition to 2024.
+- Changed the macOS-only `block_on` path to depend on `futures-executor` instead of the full `futures` facade.
+- Replaced the macOS version probe in `is_supported()` with `sw_vers`, dropping the `sysinfo` dependency.
+- Dropped `rand`: the portal handle tokens are now `scap_{pid}_{counter}` instead of a random 16-bit value.
+- Made `hotpath` an optional dependency, so default builds keep the previous dependency graph.
+
+### Performance
+
+- Rewrote the color-conversion and crop helpers as single-pass, row-wise `copy_from_slice`/vectorisable loops.
+- Negotiated PipeWire frames as BGRA and converted them off the PipeWire main loop.
+- Preallocated macOS frame extraction and collapsed three full-frame copies into one.
+- Cached the macOS mach timebase instead of querying it per frame.
+- Dropped a discarded per-frame clock syscall on Windows.
+
+### Fixed
+
+- Read the macOS YUV chrominance plane from plane 0, which duplicated luminance.
+- Made `stop_capture`/`stop` no-ops instead of panics when called twice or after a failed start.
+- Stopped capture when a `Capturer` is dropped.
+- Removed the `unwrap` from the Windows audio callback that could panic inside the realtime callback.
+- Prevented the portal handle token from colliding.
+- Returned an error for unexpected portal response codes instead of hitting `unreachable!()`.
+- Compared macOS version numbers numerically in `is_supported()` instead of lexicographically.
+- Linux: read the PipeWire node id from the right level of the portal's `Start` reply; every portal capture failed with "no usable stream" after the parser rewrite.
+- Linux: stopped offering RGBA to PipeWire. It has no conversion, so a compositor that picked it had every frame dropped.
+- Linux: no longer hand a null buffer back to PipeWire when it has none to give.
+
 ## [0.0.8](https://github.com/CapSoftware/scap/compare/v0.0.7...v0.0.8) - 2024-12-10
 
 ### Other

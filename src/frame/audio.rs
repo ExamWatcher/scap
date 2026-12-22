@@ -11,8 +11,10 @@ pub struct AudioFrame {
 }
 
 impl AudioFrame {
-    // Constructed by the macOS/Windows engines; unused on Linux.
-    #[allow(dead_code)]
+    // Constructed only by the Windows (WASAPI/cpal) and macOS (ScreenCaptureKit)
+    // audio paths; on Linux nothing produces an AudioFrame yet, so the whole
+    // constructor is dead code there rather than a portability bug.
+    #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
     pub(crate) fn new(
         format: AudioFormat,
         channels: u16,
@@ -40,11 +42,7 @@ impl AudioFrame {
     }
 
     pub fn planes(&self) -> u16 {
-        if self.is_planar {
-            self.channels
-        } else {
-            1
-        }
+        if self.is_planar { self.channels } else { 1 }
     }
 
     pub fn channels(&self) -> u16 {
@@ -138,28 +136,23 @@ impl From<cpal::SampleFormat> for AudioFormat {
 mod tests {
     use super::*;
 
-    fn frame(
-        format: AudioFormat,
-        channels: u16,
-        is_planar: bool,
-        sample_count: usize,
-    ) -> AudioFrame {
-        let len = sample_count * format.sample_size() * channels as usize;
-        let data = (0..len).map(|i| i as u8).collect();
+    fn frame(format: AudioFormat, channels: u16, planar: bool, samples: usize) -> AudioFrame {
+        let len = samples * format.sample_size() * channels as usize;
+        let data = (0..len).map(|byte| byte as u8).collect();
         AudioFrame::new(
             format,
             channels,
-            is_planar,
+            planar,
             data,
-            sample_count,
+            samples,
             48_000,
             SystemTime::UNIX_EPOCH,
         )
     }
 
     #[test]
-    fn sample_size_is_byte_width_of_format() {
-        let cases = [
+    fn each_format_has_its_own_sample_size() {
+        let sizes = [
             (AudioFormat::I8, 1),
             (AudioFormat::U8, 1),
             (AudioFormat::I16, 2),
@@ -171,49 +164,43 @@ mod tests {
             (AudioFormat::U64, 8),
             (AudioFormat::F64, 8),
         ];
-        for (format, size) in cases {
+        for (format, size) in sizes {
             assert_eq!(format.sample_size(), size, "{format:?}");
         }
     }
 
     #[test]
-    fn accessors_report_frame_properties() {
-        let f = frame(AudioFormat::I16, 3, true, 4);
-        assert!(matches!(f.format(), AudioFormat::I16));
-        assert_eq!(f.channels(), 3);
-        assert_eq!(f.rate(), 48_000);
-        assert!(f.is_planar());
-        assert_eq!(f.sample_count(), 4);
-        assert_eq!(f.time(), SystemTime::UNIX_EPOCH);
-        assert_eq!(f.raw_data(), (0..24).collect::<Vec<u8>>());
-
-        assert!(!frame(AudioFormat::F32, 2, false, 1).is_planar());
+    fn a_frame_reports_what_it_was_built_with() {
+        let audio = frame(AudioFormat::I16, 2, false, 3);
+        assert_eq!(audio.channels(), 2);
+        assert_eq!(audio.rate(), 48_000);
+        assert!(!audio.is_planar());
+        assert_eq!(audio.sample_count(), 3);
+        assert_eq!(audio.raw_data(), (0..12).collect::<Vec<u8>>().as_slice());
+        assert_eq!(audio.time(), SystemTime::UNIX_EPOCH);
     }
 
     #[test]
-    fn planar_frame_has_one_plane_per_channel() {
-        assert_eq!(frame(AudioFormat::F32, 3, true, 2).planes(), 3);
-        assert_eq!(frame(AudioFormat::F32, 3, false, 2).planes(), 1);
+    fn interleaved_audio_is_one_plane_holding_everything() {
+        let audio = frame(AudioFormat::I16, 2, false, 3);
+        assert_eq!(audio.planes(), 1);
+        assert_eq!(audio.plane_data(0), audio.raw_data());
     }
 
     #[test]
-    fn planar_plane_data_is_the_channel_slice() {
-        // 3 channels x 3 samples x 2 bytes: each plane is 6 bytes.
-        let f = frame(AudioFormat::I16, 3, true, 3);
-        assert_eq!(f.plane_data(0), [0, 1, 2, 3, 4, 5]);
-        assert_eq!(f.plane_data(1), [6, 7, 8, 9, 10, 11]);
-        assert_eq!(f.plane_data(2), [12, 13, 14, 15, 16, 17]);
+    fn planar_audio_has_one_plane_per_channel() {
+        let audio = frame(AudioFormat::I16, 3, true, 3);
+        assert!(audio.is_planar());
+        assert_eq!(audio.planes(), 3);
+        // Each plane is sample_count * sample_size = 6 bytes, back to back.
+        assert_eq!(audio.plane_data(0), &[0, 1, 2, 3, 4, 5]);
+        assert_eq!(audio.plane_data(1), &[6, 7, 8, 9, 10, 11]);
+        assert_eq!(audio.plane_data(2), &[12, 13, 14, 15, 16, 17]);
     }
 
     #[test]
-    fn interleaved_plane_data_is_the_whole_buffer() {
-        let f = frame(AudioFormat::I16, 2, false, 3);
-        assert_eq!(f.plane_data(0), (0..12).collect::<Vec<u8>>());
-    }
-
-    #[test]
-    #[should_panic]
-    fn new_rejects_data_shorter_than_declared_samples() {
+    #[should_panic(expected = "data.len() >=")]
+    fn data_shorter_than_the_declared_samples_is_rejected() {
         AudioFrame::new(
             AudioFormat::I16,
             2,

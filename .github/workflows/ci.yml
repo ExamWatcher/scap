@@ -8,51 +8,35 @@ on:
 permissions:
   contents: read
 
-# Fork-controlled code must not execute on the persistent self-hosted server.
+env:
+  IMAGE: ew-rust-ci
+
+# Every job runs in its own disposable VM on our own server, so nothing is shared
+# between jobs: each Linux job builds the toolchain image itself (a few minutes)
+# instead of passing it through a registry. Fork pull requests do not run here.
 # Push reviewed fork changes to a trusted branch; never use pull_request_target.
 jobs:
-  prepare:
+  native:
+    name: Format, lint, and Linux tests
     if: >-
       github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name == github.repository
-    name: Bootstrap cross-compilers
-    runs-on: [self-hosted, Linux, X64]
-    timeout-minutes: 60
-    outputs:
-      image: ${{ steps.image.outputs.image }}
-      rust: ${{ steps.image.outputs.rust }}
-      cache: ${{ steps.image.outputs.cache }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Build cached toolchain image
-        id: image
-        env:
-          IMAGE: ew-rust-ci:${{ github.run_id }}-${{ github.run_attempt }}
-          DEPS: >-
-            ${{ hashFiles('.github/ci/Dockerfile',
-            'Cargo.lock', 'Cargo.toml') }}
-        run: |
-          docker build --pull --tag "$IMAGE" .github/ci
-          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
-          version=$(docker run --rm "$IMAGE" rustc --version | tr ' ' '-')
-          echo "rust=$version" >> "$GITHUB_OUTPUT"
-          echo "cache=$version-$DEPS" >> "$GITHUB_OUTPUT"
-
-  native:
-    name: Format, lint, and Linux tests
-    needs: prepare
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: [self-hosted, Linux, X64, ci-scap-x64]
     timeout-minutes: 45
     steps:
+      # A path that is the same in every run: actions/cache only restores to the
+      # path it saved from.
       - name: Configure cache directory
-        env:
-          RUN: ${{ github.run_id }}-${{ github.run_attempt }}
-        run: echo "CI_CACHE=$RUNNER_TEMP/ew-rust-$RUN-native" >> "$GITHUB_ENV"
+        run: echo "CI_CACHE=$RUNNER_TEMP/ew-rust" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Build the toolchain image
+        id: image
+        run: |
+          docker build --pull --tag "$IMAGE" .github/ci
+          rust=$(docker run --rm "$IMAGE" rustc --version)
+          echo "rust=${rust//[^a-zA-Z0-9.]/-}" >> "$GITHUB_OUTPUT"
       - name: Restore Cargo and native build caches
         uses: actions/cache@v4
         with:
@@ -61,17 +45,15 @@ jobs:
             ${{ env.CI_CACHE }}/cargo/git
             ${{ env.CI_CACHE }}/target
           key: >-
-            rust-v1-native-${{ needs.prepare.outputs.cache }}-${{ github.sha }}
+            rust-v2-native-${{ steps.image.outputs.rust }}-${{
+            hashFiles('.github/ci/Dockerfile', 'Cargo.lock', 'Cargo.toml') }}-${{ github.sha }}
           restore-keys: |
-            rust-v1-native-${{ needs.prepare.outputs.cache }}-
-            rust-v1-native-${{ needs.prepare.outputs.rust }}-
+            rust-v2-native-${{ steps.image.outputs.rust }}-
       - name: Check and test
-        env:
-          IMAGE: ${{ needs.prepare.outputs.image }}
         run: |
           mkdir -p "$CI_CACHE"
           docker run --rm --user "$(id -u):$(id -g)" \
-            --env HOME=/ci-cache --env CARGO_BUILD_JOBS=2 \
+            --env HOME=/ci-cache --env CARGO_BUILD_JOBS=4 \
             --volume "$CI_CACHE:/ci-cache" \
             --volume "$GITHUB_WORKSPACE:/work:ro" --workdir /work \
             "$IMAGE" bash .github/ci/check.sh native
@@ -81,12 +63,13 @@ jobs:
 
   cross:
     name: Build (${{ matrix.target }})
-    needs: prepare
-    runs-on: [self-hosted, Linux, X64]
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, Linux, X64, ci-scap-x64]
     timeout-minutes: 60
     strategy:
       fail-fast: false
-      max-parallel: 2
       matrix:
         target:
           - x86_64-pc-windows-msvc
@@ -94,15 +77,19 @@ jobs:
           - x86_64-unknown-linux-gnu
           - aarch64-unknown-linux-gnu
     steps:
+      # A path that is the same in every run: actions/cache only restores to the
+      # path it saved from.
       - name: Configure cache directory
-        env:
-          RUN: ${{ github.run_id }}-${{ github.run_attempt }}
-          TARGET: ${{ matrix.target }}
-        run: |
-          echo "CI_CACHE=$RUNNER_TEMP/ew-rust-$RUN-$TARGET" >> "$GITHUB_ENV"
+        run: echo "CI_CACHE=$RUNNER_TEMP/ew-rust" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Build the toolchain image
+        id: image
+        run: |
+          docker build --pull --tag "$IMAGE" .github/ci
+          rust=$(docker run --rm "$IMAGE" rustc --version)
+          echo "rust=${rust//[^a-zA-Z0-9.]/-}" >> "$GITHUB_OUTPUT"
       - name: Restore Cargo, SDK, and target caches
         uses: actions/cache@v4
         with:
@@ -113,19 +100,17 @@ jobs:
             ${{ env.CI_CACHE }}/xwin
             ${{ env.CI_CACHE }}/.cache
           key: >-
-            rust-v1-${{ matrix.target }}-${{
-            needs.prepare.outputs.cache }}-${{ github.sha }}
+            rust-v2-${{ matrix.target }}-${{ steps.image.outputs.rust }}-${{
+            hashFiles('.github/ci/Dockerfile', 'Cargo.lock', 'Cargo.toml') }}-${{ github.sha }}
           restore-keys: |
-            rust-v1-${{ matrix.target }}-${{ needs.prepare.outputs.cache }}-
-            rust-v1-${{ matrix.target }}-${{ needs.prepare.outputs.rust }}-
+            rust-v2-${{ matrix.target }}-${{ steps.image.outputs.rust }}-
       - name: Cross-compile library, binaries, and tests
         env:
-          IMAGE: ${{ needs.prepare.outputs.image }}
           TARGET: ${{ matrix.target }}
         run: |
           mkdir -p "$CI_CACHE"
           docker run --rm --user "$(id -u):$(id -g)" \
-            --env HOME=/ci-cache --env CARGO_BUILD_JOBS=2 \
+            --env HOME=/ci-cache --env CARGO_BUILD_JOBS=4 \
             --volume "$CI_CACHE:/ci-cache" \
             --volume "$GITHUB_WORKSPACE:/work:ro" --workdir /work \
             "$IMAGE" bash .github/ci/check.sh "$TARGET"
@@ -138,7 +123,7 @@ jobs:
       github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name == github.repository
     name: macOS build and native tests (${{ matrix.target }})
-    runs-on: [self-hosted, macOS, ARM64]
+    runs-on: [self-hosted, macOS, X64, ci-scap-macos-x64]
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -146,7 +131,7 @@ jobs:
       matrix:
         target: [aarch64-apple-darwin, x86_64-apple-darwin]
     env:
-      CARGO_BUILD_JOBS: '2'
+      CARGO_BUILD_JOBS: '6'
       CARGO_TARGET_DIR: >-
         ${{ github.workspace }}/target/macos-${{ matrix.target }}
     steps:
@@ -171,7 +156,7 @@ jobs:
             macos-rustup-v1-${{ matrix.target }}-
       - name: Bootstrap isolated rustup
         run: bash .github/ci/prepare-macos-rust.sh install
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@nightly
         with:
           targets: ${{ matrix.target }}
       - name: Identify Rust and Apple SDK versions
@@ -193,27 +178,8 @@ jobs:
             '.github/ci/check-macos.sh') }}-${{ github.sha }}
           restore-keys: >-
             macos-v1-${{ matrix.target }}-${{ steps.rust.outputs.version }}-
-      - name: Build both architectures; run only native ARM64 tests
+      - name: Build both architectures; run only native Intel tests
         env:
           TARGET: ${{ matrix.target }}
           CI_REPO_TOKEN: ${{ secrets.CI_REPO_TOKEN }}
         run: bash .github/ci/check-macos.sh "$TARGET"
-
-  cleanup:
-    name: Remove per-run containers and temporary files
-    if: always() && needs.prepare.result == 'success'
-    needs: [prepare, native, cross]
-    runs-on: [self-hosted, Linux, X64]
-    timeout-minutes: 5
-    steps:
-      # actions/cache post steps have saved successful builds by this point.
-      # Leave Docker's shared build layers intact for subsequent runs.
-      - name: Clean only this run's files and image tag
-        env:
-          IMAGE: ${{ needs.prepare.outputs.image }}
-          CACHE_PREFIX: >-
-            ${{ runner.temp }}/ew-rust-${{ github.run_id }}-${{
-            github.run_attempt }}-
-        run: |
-          rm -rf "${CACHE_PREFIX}"*
-          docker image rm "$IMAGE"

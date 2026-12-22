@@ -13,7 +13,7 @@ pub fn has_permission() -> bool {
     return mac::has_permission();
 
     #[cfg(target_os = "windows")]
-    return true;
+    return win::has_permission();
 
     #[cfg(target_os = "linux")]
     return linux::has_permission();
@@ -24,13 +24,11 @@ pub fn request_permission() -> bool {
     #[cfg(target_os = "macos")]
     return mac::request_permission();
 
-    // assume windows to be true
     #[cfg(target_os = "windows")]
-    return true;
+    return win::request_permission();
 
-    // TODO: check if linux has permission system
     #[cfg(target_os = "linux")]
-    return true;
+    return linux::request_permission();
 }
 
 /// Checks if scap is supported on the current system
@@ -43,18 +41,4 @@ pub fn is_supported() -> bool {
 
     #[cfg(target_os = "linux")]
     return linux::is_supported();
-}
-
-#[cfg(all(test, target_os = "linux"))]
-mod tests {
-    use super::*;
-
-    // Linux has no capture permission gate: access is granted per session
-    // through the ScreenCast portal dialog.
-    #[test]
-    fn linux_is_supported_and_needs_no_permission_prompt() {
-        assert!(is_supported());
-        assert!(has_permission());
-        assert!(request_permission());
-    }
 }

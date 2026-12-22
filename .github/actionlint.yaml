@@ -1,0 +1,6 @@
+---
+# Our own runner labels, which actionlint cannot know.
+self-hosted-runner:
+  labels:
+    - ci-scap-x64
+    - ci-scap-macos-x64

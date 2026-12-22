@@ -1,5 +1,5 @@
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
-use std::sync::mpsc;
 use std::{cmp, sync::Arc};
 
 use cidre::mach;
@@ -8,17 +8,15 @@ use cidre::{
     arc, cg, cm, cv, define_obj_type, dispatch, ns, objc,
     sc::{self, StreamDelegate, StreamOutput, StreamOutputImpl},
 };
-use futures::executor::block_on;
+use futures_executor::block_on;
 
 use crate::frame::{AudioFormat, AudioFrame, Frame, FrameType, VideoFrame};
 use crate::targets::Target;
 use crate::{
-    capturer::{Area, Options, Point, Resolution, Size},
+    capturer::{Area, FrameSender, Options, Point, Resolution, Size},
     frame::BGRAFrame,
     targets,
 };
-
-use super::ChannelItem;
 
 pub(crate) mod ext;
 mod pixel_buffer;
@@ -47,13 +45,13 @@ impl sc::stream::DelegateImpl for ErrorHandler {
         eprintln!("Screen capture error occurred.");
         self.inner_mut()
             .error_flag
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 }
 
 #[repr(C)]
 pub struct CapturerInner {
-    pub tx: mpsc::Sender<ChannelItem>,
+    pub tx: FrameSender,
 }
 
 define_obj_type!(pub Capturer + StreamOutputImpl, CapturerInner, CAPTURER);
@@ -69,7 +67,10 @@ impl sc::stream::OutputImpl for Capturer {
         sample_buf: &mut cm::SampleBuf,
         kind: sc::OutputType,
     ) {
-        let _ = self.inner_mut().tx.send((sample_buf.retained(), kind));
+        // Bounded queue: drop the newest sample when a slow consumer is
+        // behind (prevents unbounded memory growth / OOM). `try_send`
+        // never blocks the ScreenCaptureKit dispatch queue.
+        let _ = self.inner_mut().tx.try_send((sample_buf.retained(), kind));
     }
 }
 
@@ -88,7 +89,7 @@ pub(crate) enum CreateCapturerError {
 
 pub(crate) fn create_capturer(
     options: &Options,
-    tx: mpsc::Sender<ChannelItem>,
+    tx: FrameSender,
     error_flag: Arc<AtomicBool>,
 ) -> Result<StreamParts, CreateCapturerError> {
     // If no target is specified, capture the main display
@@ -178,13 +179,23 @@ pub(crate) fn create_capturer(
     stream_config.set_src_rect(source_rect);
     stream_config.set_pixel_format(pixel_format);
     stream_config.set_shows_cursor(options.show_cursor);
-    stream_config.set_minimum_frame_interval(cm::Time {
-        value: 1,
-        scale: options.fps as i32,
-        epoch: 0,
-        flags: cm::TimeFlags::VALID,
-    });
+    // Windows path guards `fps == 0` (means "OS default"); do the same here.
+    // `Options::default()` is fps:0, and a minimum-interval of 1/0 would be
+    // invalid — leave the system default in that case.
+    if options.fps >= 1 {
+        stream_config.set_minimum_frame_interval(cm::Time {
+            value: 1,
+            scale: options.fps as i32,
+            epoch: 0,
+            flags: cm::TimeFlags::VALID,
+        });
+    }
     stream_config.set_captures_audio(options.captures_audio);
+    // Bound how far ScreenCaptureKit may run ahead of the consumer. The frame
+    // channel is bounded and drops on overflow, so a shallow queue is enough to
+    // absorb jitter while keeping latency and IOSurface memory predictable
+    // (~queueDepth x frame size; SCK's own default is 3, so this caps it).
+    stream_config.set_queue_depth(3);
 
     let error_handler = ErrorHandler::with(ErrorHandlerInner { error_flag });
     let stream = sc::Stream::with_delegate(&filter, &stream_config, error_handler.as_ref());
@@ -195,15 +206,17 @@ pub(crate) fn create_capturer(
 
     let capturer = Capturer::with(capturer);
 
+    // `.map_err` instead of `.unwrap()`: failing to attach an output is a capture
+    // that can never start, so report it to the caller rather than aborting.
     if options.captures_audio {
         stream
             .add_stream_output(capturer.as_ref(), sc::OutputType::Audio, Some(&queue))
-            .unwrap();
+            .map_err(|err| CreateCapturerError::OtherNative(err.retained()))?;
     }
 
     stream
         .add_stream_output(capturer.as_ref(), sc::OutputType::Screen, Some(&queue))
-        .unwrap();
+        .map_err(|err| CreateCapturerError::OtherNative(err.retained()))?;
 
     Ok((capturer, error_handler, stream))
 }
@@ -275,6 +288,15 @@ pub fn get_crop_area(options: &Options) -> Area {
         })
 }
 
+/// `mach_timebase_info` is a syscall and the ratio is fixed for the life of the
+/// process, so resolve it once instead of on every captured frame.
+static TIMEBASE: OnceLock<mach::TimeBaseInfo> = OnceLock::new();
+
+fn timebase() -> &'static mach::TimeBaseInfo {
+    TIMEBASE.get_or_init(mach::TimeBaseInfo::new)
+}
+
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub fn process_sample_buffer(
     mut sample: arc::R<cm::SampleBuf>,
     of_type: sc::stream::OutputType,
@@ -286,21 +308,31 @@ pub fn process_sample_buffer(
     let frame_cm_time = sample.pts();
     let frame_mach_time = cm::Clock::convert_host_time_to_sys_units(frame_cm_time);
 
-    let mach_time_diff = if frame_mach_time > system_mach_time {
-        (frame_mach_time - system_mach_time) as i64
+    // Same bits as the old `if frame > now { a - b } else { -(b - a) }` pair:
+    // wrapping two's-complement subtraction already yields the negative value, and
+    // unlike the old branch it cannot overflow on `-i64::MIN`.
+    let mach_time_diff = (frame_mach_time as i64).wrapping_sub(system_mach_time as i64);
+
+    // Convert mach time difference to nanoseconds. A zero ratio would divide by
+    // zero and panic this callback, so treat a failed syscall as 1:1 nanoseconds.
+    let mach_timebase = timebase();
+    let (numer, denom) = if mach_timebase.numer == 0 || mach_timebase.denom == 0 {
+        (1, 1)
     } else {
-        -((system_mach_time - frame_mach_time) as i64)
+        (mach_timebase.numer as i64, mach_timebase.denom as i64)
     };
+    let nanos_diff = mach_time_diff.wrapping_mul(numer) / denom;
 
-    // Convert mach time difference to nanoseconds
-    let mach_timebase = mach::TimeBaseInfo::new();
-    let nanos_diff = (mach_time_diff * mach_timebase.numer as i64) / mach_timebase.denom as i64;
-
-    // Calculate frame SystemTime
+    // Calculate frame SystemTime. `checked_*` because a bogus timestamp must not
+    // panic on an out-of-range SystemTime; fall back to "now" and keep the frame.
     let frame_system_time = if nanos_diff >= 0 {
-        system_time + std::time::Duration::from_nanos(nanos_diff as u64)
+        system_time
+            .checked_add(std::time::Duration::from_nanos(nanos_diff as u64))
+            .unwrap_or(system_time)
     } else {
-        system_time - std::time::Duration::from_nanos((-nanos_diff) as u64)
+        system_time
+            .checked_sub(std::time::Duration::from_nanos(nanos_diff.unsigned_abs()))
+            .unwrap_or(system_time)
     };
 
     match of_type {
@@ -310,40 +342,37 @@ pub fn process_sample_buffer(
                 iter.next()
             })?;
 
+            // `try_as_number` (not `as_number`, which asserts on the type id) and no
+            // `unwrap`: a missing/odd status is a frame to drop, never a panic on
+            // ScreenCaptureKit's dispatch queue. The match is this arm's value.
             match attaches
                 .get(sc::FrameInfo::status().as_cf())?
-                .as_number()
-                .to_i32()
-                .unwrap()
+                .try_as_number()?
+                .to_i32()?
             {
-                0 => unsafe {
-                    return Some(Frame::Video(match output_type {
-                        FrameType::YUVFrame => {
-                            let yuvframe =
-                                pixelformat::create_yuv_frame(sample.as_mut(), frame_system_time)
-                                    .unwrap();
-                            VideoFrame::YUVFrame(yuvframe)
-                        }
-                        FrameType::RGB => {
-                            let rgbframe =
-                                pixelformat::create_rgb_frame(sample.as_mut(), frame_system_time)
-                                    .unwrap();
-                            VideoFrame::RGB(rgbframe)
-                        }
-                        FrameType::BGR0 => {
-                            let bgrframe =
-                                pixelformat::create_bgr_frame(sample.as_mut(), frame_system_time)
-                                    .unwrap();
-                            VideoFrame::BGR0(bgrframe)
-                        }
-                        FrameType::BGRAFrame => {
-                            let bgraframe =
-                                pixelformat::create_bgra_frame(sample.as_mut(), frame_system_time)
-                                    .unwrap();
-                            VideoFrame::BGRA(bgraframe)
-                        }
-                    }));
-                },
+                0 => {
+                    // A malformed buffer now yields `None` (dropped frame) instead of
+                    // unwrapping a panic out of this callback.
+                    let video = match output_type {
+                        FrameType::YUVFrame => unsafe {
+                            pixelformat::create_yuv_frame(sample.as_mut(), frame_system_time)
+                                .map(VideoFrame::YUVFrame)
+                        },
+                        FrameType::RGB => unsafe {
+                            pixelformat::create_rgb_frame(sample.as_mut(), frame_system_time)
+                                .map(VideoFrame::RGB)
+                        },
+                        FrameType::BGR0 => unsafe {
+                            pixelformat::create_bgr_frame(sample.as_mut(), frame_system_time)
+                                .map(VideoFrame::BGR0)
+                        },
+                        FrameType::BGRAFrame => unsafe {
+                            pixelformat::create_bgra_frame(sample.as_mut(), frame_system_time)
+                                .map(VideoFrame::BGRA)
+                        },
+                    }?;
+                    Some(Frame::Video(video))
+                }
                 1 => {
                     // Quick hack - just send an empty frame, and the caller can figure out how to handle it
                     if let FrameType::BGRAFrame = output_type {
@@ -354,11 +383,10 @@ pub fn process_sample_buffer(
                             data: vec![],
                         })));
                     }
+                    None
                 }
-                _ => {}
-            };
-
-            None
+                _ => None,
+            }
         }
         sc::stream::OutputType::Audio => {
             let list = sample.audio_buf_list::<2>().ok()?;

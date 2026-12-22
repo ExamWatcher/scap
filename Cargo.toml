@@ -2,7 +2,7 @@
 name = "scap"
 description = "Modern, high-performance screen capture library for Rust. Cross-platform."
 version = "0.1.0-beta.1"
-edition = "2021"
+edition = "2024"
 rust-version = "1.85"
 license = "MIT"
 authors = [
@@ -16,9 +16,28 @@ keywords = ["screen", "recording", "video", "capture", "media"]
 categories = ["graphics", "multimedia", "multimedia::video"]
 
 [dependencies]
-futures = "0.3.34"
-sysinfo = "0.39.6"
-thiserror = "2.0.20"
+thiserror = "2.0.21"
+# In-app profiler. Optional and feature-gated below: with the `hotpath`
+# feature off this crate is never compiled, so library consumers pay nothing.
+hotpath = { version = "0.28.6", optional = true }
+
+[features]
+default = ["wayland-enum"]
+# `cargo run --release --features hotpath` instruments `src/main.rs` and
+# `examples/profile_frames.rs` and prints a per-function report on exit.
+hotpath = ["dep:hotpath", "hotpath/hotpath"]
+hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc"]
+hotpath-cpu = ["hotpath", "hotpath/hotpath-cpu"]
+# Wayland window enumeration (`ext-foreign-toplevel-list-v1` /
+# `zwlr-foreign-toplevel-management-v1`). On by default; disable with
+# `--no-default-features` to drop the three wayland crates and the libwayland
+# build dependency. Capture is unaffected either way: it always goes through the
+# xdg-desktop-portal, which needs none of this.
+wayland-enum = [
+	"dep:wayland-client",
+	"dep:wayland-protocols",
+	"dep:wayland-protocols-wlr",
+]
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-capture = "2.0.1"
@@ -28,6 +47,9 @@ cpal = "0.18.2"
 core-graphics-helmer-fork = "0.24.0"
 cocoa = "0.27.0"
 objc = "0.2.7"
+# Only `block_on` is needed (for cidre's futures); `futures-executor` is the
+# minimal executor, the full `futures` facade only added unused sub-crates.
+futures-executor = "0.3.34"
 cidre = { version = "0.9.2", default-features = false, features = [
 	"async",
 	"av",
@@ -39,4 +61,15 @@ cidre = { version = "0.9.2", default-features = false, features = [
 [target.'cfg(target_os = "linux")'.dependencies]
 pipewire = "0.10.1"
 dbus = "0.9.12"
-rand = "0.10.3"
+# Pure-Rust X11/XCB bindings (no C toolchain, no unsafe by default): window and
+# monitor capture on Xorg, and window enumeration on XWayland.
+x11rb = { version = "0.14", features = ["composite", "randr"] }
+# Wayland *enumeration* only (capture goes through the portal). Needed because
+# neither standardized nor wlroots toplevel protocols exist everywhere, so both
+# are probed at runtime; see `targets/linux/wayland.rs`.
+wayland-client = { version = "0.31", optional = true }
+# `staging` is required for `ext-foreign-toplevel-list-v1` in wayland-protocols
+# 0.32: the protocol is standardised in wayland-protocols itself but the Rust
+# binding still gates it behind the staging feature.
+wayland-protocols = { version = "0.32", features = ["client", "staging"], optional = true }
+wayland-protocols-wlr = { version = "0.3", features = ["client"], optional = true }

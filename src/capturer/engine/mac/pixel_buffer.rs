@@ -12,11 +12,9 @@ impl RawCapturer<'_> {
         let capturer = &self.capturer;
 
         loop {
-            let error_flag = capturer
-                .engine
-                .error_flag
-                .load(std::sync::atomic::Ordering::Relaxed);
-            if error_flag {
+            if !capturer.running.load(std::sync::atomic::Ordering::Acquire)
+                || capturer.engine.has_stopped_with_error()
+            {
                 return Err(mpsc::RecvError);
             }
 

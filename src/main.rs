@@ -7,6 +7,11 @@ use scap::{
 };
 use std::process;
 
+// `#[hotpath::main]` wraps the body, installs the profiler and prints the
+// report on exit. With the `hotpath` feature off the attribute is not applied
+// at all, so `hotpath` is not even a dependency of a normal build:
+//     cargo run --release --features hotpath,hotpath-alloc
+#[cfg_attr(feature = "hotpath", hotpath::main)]
 fn main() {
     // Check if the platform is supported
     if !scap::is_supported() {
