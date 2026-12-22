@@ -38,11 +38,14 @@ if [[ "$mode" == native ]]; then
     exit 0
 fi
 
+features=(--all-features)
 case "$mode" in
     x86_64-pc-windows-msvc|aarch64-pc-windows-msvc)
         # cargo-xwin downloads the Microsoft CRT/Windows SDK and uses clang-cl
         # and lld-link. Neither MinGW nor the Windows GNU ABI is involved.
         build=(cargo xwin build)
+        # Every feature but hotpath-cpu, which hotpath refuses to build for Windows.
+        features=(--features wayland-enum,hotpath-alloc)
         ;;
     aarch64-unknown-linux-gnu)
         export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
@@ -64,4 +67,4 @@ esac
 # --all-targets links test harnesses/examples/binaries as well as building the
 # library. Cross-built tests must NOT be executed on the Linux x86_64 host.
 "${build[@]}" "${locked[@]}" --target "$mode" --all-targets
-"${build[@]}" "${locked[@]}" --target "$mode" --all-targets --all-features
+"${build[@]}" "${locked[@]}" --target "$mode" --all-targets "${features[@]}"
