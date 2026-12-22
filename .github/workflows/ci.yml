@@ -8,82 +8,35 @@ on:
 permissions:
   contents: read
 
-# Fork-controlled code must not execute on the persistent self-hosted server.
+env:
+  IMAGE: ew-rust-ci
+
+# Every job runs in its own disposable VM on our own server, so nothing is shared
+# between jobs: each Linux job builds the toolchain image itself (a few minutes)
+# instead of passing it through a registry. Fork pull requests do not run here.
 # Push reviewed fork changes to a trusted branch; never use pull_request_target.
 jobs:
-  prepare:
+  native:
+    name: Format, lint, and Linux tests
     if: >-
       github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name == github.repository
-    name: Bootstrap cross-compilers
-    runs-on: [self-hosted, Linux, X64]
-    timeout-minutes: 60
-    permissions:
-      contents: read
-      packages: write
-    outputs:
-      image: ${{ steps.image.outputs.image }}
-      toolchain: ${{ steps.image.outputs.toolchain }}
-      cache: ${{ steps.image.outputs.cache }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      # Every job runs on its own disposable VM, so the image cannot stay in a
-      # local Docker daemon: it is shared through GHCR. Its tag names the
-      # Dockerfile and the digest of the daily rustlang/rust:nightly-trixie-slim base,
-      # so each new nightly or a Dockerfile change builds a new image and
-      # anything else reuses the pushed one.
-      - name: Build or reuse the toolchain image
-        id: image
-        env:
-          GHCR_TOKEN: ${{ github.token }}
-          RECIPE: ${{ hashFiles('.github/ci/Dockerfile') }}
-          DEPS: >-
-            ${{ hashFiles('.github/ci/Dockerfile',
-            'Cargo.lock', 'Cargo.toml') }}
-        run: |
-          echo "$GHCR_TOKEN" |
-            docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          # Separate steps: `bash -e` has no pipefail, and a failed lookup must
-          # stop the job instead of hashing an error message.
-          manifest=$(docker manifest inspect rustlang/rust:nightly-trixie-slim)
-          base=$(sha256sum <<< "$manifest" | cut -c1-16)
-          toolchain="${RECIPE:0:16}-$base"
-          repo=${GITHUB_REPOSITORY,,}
-          image="ghcr.io/${repo%%/*}/rust-ci-${repo#*/}:$toolchain"
-          if docker manifest inspect "$image" > /dev/null 2>&1; then
-            echo "Reusing $image"
-          else
-            docker build --pull --tag "$image" .github/ci
-            docker push "$image"
-          fi
-          echo "image=$image" >> "$GITHUB_OUTPUT"
-          echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
-          echo "cache=$toolchain-$DEPS" >> "$GITHUB_OUTPUT"
-
-  native:
-    name: Format, lint, and Linux tests
-    needs: prepare
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: [self-hosted, Linux, X64, ci-examwatcher-x64]
     timeout-minutes: 45
-    permissions:
-      contents: read
-      packages: read
     steps:
+      # A path that is the same in every run: actions/cache only restores to the
+      # path it saved from.
       - name: Configure cache directory
-        env:
-          RUN: ${{ github.run_id }}-${{ github.run_attempt }}
-        run: echo "CI_CACHE=$RUNNER_TEMP/ew-rust-$RUN-native" >> "$GITHUB_ENV"
+        run: echo "CI_CACHE=$RUNNER_TEMP/ew-rust" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Log in to GHCR for the toolchain image
-        env:
-          GHCR_TOKEN: ${{ github.token }}
+      - name: Build the toolchain image
+        id: image
         run: |
-          echo "$GHCR_TOKEN" |
-            docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker build --pull --tag "$IMAGE" .github/ci
+          rust=$(docker run --rm "$IMAGE" rustc --version)
+          echo "rust=${rust//[^a-zA-Z0-9.]/-}" >> "$GITHUB_OUTPUT"
       - name: Restore Cargo and native build caches
         uses: actions/cache@v4
         with:
@@ -92,17 +45,15 @@ jobs:
             ${{ env.CI_CACHE }}/cargo/git
             ${{ env.CI_CACHE }}/target
           key: >-
-            rust-v1-native-${{ needs.prepare.outputs.cache }}-${{ github.sha }}
+            rust-v2-native-${{ steps.image.outputs.rust }}-${{
+            hashFiles('.github/ci/Dockerfile', 'Cargo.lock', 'Cargo.toml') }}-${{ github.sha }}
           restore-keys: |
-            rust-v1-native-${{ needs.prepare.outputs.cache }}-
-            rust-v1-native-${{ needs.prepare.outputs.toolchain }}-
+            rust-v2-native-${{ steps.image.outputs.rust }}-
       - name: Check and test
-        env:
-          IMAGE: ${{ needs.prepare.outputs.image }}
         run: |
           mkdir -p "$CI_CACHE"
           docker run --rm --user "$(id -u):$(id -g)" \
-            --env HOME=/ci-cache --env CARGO_BUILD_JOBS=2 \
+            --env HOME=/ci-cache --env CARGO_BUILD_JOBS=4 \
             --volume "$CI_CACHE:/ci-cache" \
             --volume "$GITHUB_WORKSPACE:/work:ro" --workdir /work \
             "$IMAGE" bash .github/ci/check.sh native
@@ -112,15 +63,13 @@ jobs:
 
   cross:
     name: Build (${{ matrix.target }})
-    needs: prepare
-    runs-on: [self-hosted, Linux, X64]
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, Linux, X64, ci-examwatcher-x64]
     timeout-minutes: 60
-    permissions:
-      contents: read
-      packages: read
     strategy:
       fail-fast: false
-      max-parallel: 2
       matrix:
         target:
           - x86_64-pc-windows-msvc
@@ -128,21 +77,19 @@ jobs:
           - x86_64-unknown-linux-gnu
           - aarch64-unknown-linux-gnu
     steps:
+      # A path that is the same in every run: actions/cache only restores to the
+      # path it saved from.
       - name: Configure cache directory
-        env:
-          RUN: ${{ github.run_id }}-${{ github.run_attempt }}
-          TARGET: ${{ matrix.target }}
-        run: |
-          echo "CI_CACHE=$RUNNER_TEMP/ew-rust-$RUN-$TARGET" >> "$GITHUB_ENV"
+        run: echo "CI_CACHE=$RUNNER_TEMP/ew-rust" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Log in to GHCR for the toolchain image
-        env:
-          GHCR_TOKEN: ${{ github.token }}
+      - name: Build the toolchain image
+        id: image
         run: |
-          echo "$GHCR_TOKEN" |
-            docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker build --pull --tag "$IMAGE" .github/ci
+          rust=$(docker run --rm "$IMAGE" rustc --version)
+          echo "rust=${rust//[^a-zA-Z0-9.]/-}" >> "$GITHUB_OUTPUT"
       - name: Restore Cargo, SDK, and target caches
         uses: actions/cache@v4
         with:
@@ -153,19 +100,17 @@ jobs:
             ${{ env.CI_CACHE }}/xwin
             ${{ env.CI_CACHE }}/.cache
           key: >-
-            rust-v1-${{ matrix.target }}-${{
-            needs.prepare.outputs.cache }}-${{ github.sha }}
+            rust-v2-${{ matrix.target }}-${{ steps.image.outputs.rust }}-${{
+            hashFiles('.github/ci/Dockerfile', 'Cargo.lock', 'Cargo.toml') }}-${{ github.sha }}
           restore-keys: |
-            rust-v1-${{ matrix.target }}-${{ needs.prepare.outputs.cache }}-
-            rust-v1-${{ matrix.target }}-${{ needs.prepare.outputs.toolchain }}-
+            rust-v2-${{ matrix.target }}-${{ steps.image.outputs.rust }}-
       - name: Cross-compile library, binaries, and tests
         env:
-          IMAGE: ${{ needs.prepare.outputs.image }}
           TARGET: ${{ matrix.target }}
         run: |
           mkdir -p "$CI_CACHE"
           docker run --rm --user "$(id -u):$(id -g)" \
-            --env HOME=/ci-cache --env CARGO_BUILD_JOBS=2 \
+            --env HOME=/ci-cache --env CARGO_BUILD_JOBS=4 \
             --volume "$CI_CACHE:/ci-cache" \
             --volume "$GITHUB_WORKSPACE:/work:ro" --workdir /work \
             "$IMAGE" bash .github/ci/check.sh "$TARGET"
@@ -178,7 +123,7 @@ jobs:
       github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name == github.repository
     name: macOS build and native tests (${{ matrix.target }})
-    runs-on: [self-hosted, macOS, ARM64]
+    runs-on: [self-hosted, macOS, X64, ci-examwatcher-macos-x64]
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -186,7 +131,7 @@ jobs:
       matrix:
         target: [aarch64-apple-darwin, x86_64-apple-darwin]
     env:
-      CARGO_BUILD_JOBS: '2'
+      CARGO_BUILD_JOBS: '6'
       CARGO_TARGET_DIR: >-
         ${{ github.workspace }}/target/macos-${{ matrix.target }}
     steps:
@@ -233,7 +178,7 @@ jobs:
             '.github/ci/check-macos.sh') }}-${{ github.sha }}
           restore-keys: >-
             macos-v1-${{ matrix.target }}-${{ steps.rust.outputs.version }}-
-      - name: Build both architectures; run only native ARM64 tests
+      - name: Build both architectures; run only native Intel tests
         env:
           TARGET: ${{ matrix.target }}
           CI_REPO_TOKEN: ${{ secrets.CI_REPO_TOKEN }}

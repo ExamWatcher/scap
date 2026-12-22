@@ -1,0 +1,6 @@
+---
+# Our own runner labels, which actionlint cannot know.
+self-hosted-runner:
+  labels:
+    - ci-examwatcher-x64
+    - ci-examwatcher-macos-x64

@@ -1,5 +1,5 @@
 # Linux and Windows compilation happens here, not on the Arch host.
-# macOS builds and platform tests use the native M2 runner, not this image.
+# macOS builds and platform tests use the macOS VM, not this image.
 # Rust nightly, rebuilt daily by rust-lang on Debian 13 (trixie).
 FROM rustlang/rust:nightly-trixie-slim
 
