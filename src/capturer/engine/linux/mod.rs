@@ -64,7 +64,7 @@ struct State {
     /// replaces the old `while state == 0 { sleep(10ms) }` busy-wait: startup
     /// costs zero wakeups and shutdown is immediate.
     changed: Condvar,
-    /// Set by `state_changed_callback` when PipeWire reports `StreamState::Error`.
+    /// Set by `on_state_changed` when PipeWire reports `StreamState::Error`.
     stream_error: AtomicBool,
 }
 
@@ -216,6 +216,35 @@ impl Drop for LoopGuard<'_> {
     }
 }
 
+/// Pixel formats offered to PipeWire, the preferred one first. Every entry must
+/// be one [`convert_to_bgra`] handles: a format offered here but not converted
+/// there would let the compositor pick a stream whose every frame is dropped.
+///
+/// BGRA leads because it is the layout `VideoFrame::BGRA` already wants, so a
+/// compositor that honours it (KDE and GNOME both can) costs us zero conversion
+/// work. The rest stay as fallbacks and are converted on the worker thread.
+const OFFERED_VIDEO_FORMATS: [VideoFormat; 4] = [
+    VideoFormat::BGRA,
+    VideoFormat::RGB,
+    VideoFormat::RGBx,
+    VideoFormat::BGRx,
+];
+
+/// The `EnumFormat` choice for [`OFFERED_VIDEO_FORMATS`].
+fn offered_video_formats() -> pw::spa::pod::Value {
+    let [default, alternatives @ ..] = OFFERED_VIDEO_FORMATS;
+    pw::spa::pod::Value::Choice(pw::spa::pod::ChoiceValue::Id(pw::spa::utils::Choice(
+        pw::spa::utils::ChoiceFlags::empty(),
+        pw::spa::utils::ChoiceEnum::Enum {
+            default: pw::spa::utils::Id(default.as_raw()),
+            alternatives: alternatives
+                .iter()
+                .map(|format| pw::spa::utils::Id(format.as_raw()))
+                .collect(),
+        },
+    )))
+}
+
 #[derive(Clone)]
 struct ListenerUserData {
     /// Hand-off to the conversion worker; bounded, never blocked on.
@@ -224,12 +253,9 @@ struct ListenerUserData {
     pub state: Arc<State>,
 }
 
-fn param_changed_callback(
-    _stream: &Stream,
-    user_data: &mut ListenerUserData,
-    id: u32,
-    param: Option<&Pod>,
-) {
+/// Record the negotiated format when PipeWire reports a raw video `Format`
+/// param. Every other param is ignored.
+fn on_param_changed(user_data: &mut ListenerUserData, id: u32, param: Option<&Pod>) {
     let Some(param) = param else {
         return;
     };
@@ -259,15 +285,11 @@ fn param_changed_callback(
     }
 }
 
-fn state_changed_callback(
-    _stream: &Stream,
-    user_data: &mut ListenerUserData,
-    _old: StreamState,
-    new: StreamState,
-) {
+/// Stop the capture loop when the stream enters the error state.
+fn on_state_changed(state: &State, new: StreamState) {
     if let StreamState::Error(e) = new {
         eprintln!("pipewire: State changed to error({e})");
-        user_data.state.signal_stream_error();
+        state.signal_stream_error();
     }
 }
 
@@ -404,79 +426,90 @@ fn conversion_worker(rx: Receiver<RawFrame>, tx: FrameSender) {
     }
 }
 
+/// Copy the frame out of a dequeued buffer's first data plane.
+///
+/// `None` drops the frame: no `spa_buffer`, no data plane, a layout we cannot
+/// convert, or a plane whose size disagrees with the negotiated format.
+///
+/// # Safety
+/// `buffer` must be null or a valid `spa_buffer` whose first `spa_data` (if
+/// `n_datas > 0`) is valid, with `data` null or readable for `maxsize` bytes.
+unsafe fn copy_frame(
+    buffer: *mut spa_buffer,
+    info: spa::param::video::VideoInfoRaw,
+) -> Option<RawFrame> {
+    if buffer.is_null() || unsafe { (*buffer).n_datas } < 1 {
+        return None;
+    }
+
+    // The buffer's own timestamp (spa_meta_header.pts) is a PipeWire monotonic
+    // nanosecond count since an arbitrary reference — not wall-clock.
+    // display_time's SystemTime contract is wall-clock, so we use
+    // SystemTime::now() here (matches what the macOS and Windows
+    // engines do today).  Relative frame ordering survives via
+    // channel-send order; sub-millisecond buffer timing is lost.
+    let _ = unsafe { get_timestamp(buffer) }; // unused until we wire pts elsewhere
+    let display_time = SystemTime::now();
+
+    let size = info.size();
+    let (width, height) = (size.width, size.height);
+    let format = info.format();
+    // Validate before allocating. Anything outside the negotiated set,
+    // or a buffer whose data plane is not exactly `w*h*bpp` (stride-
+    // padded rows would skew the image), drops the frame — never a panic
+    // on the PipeWire thread, and the caller re-queues the buffer.
+    let Some((source_len, _)) = layout_lengths(format, width, height) else {
+        eprintln!("unsupported pipewire frame format ({format:?}); dropping frame");
+        return None;
+    };
+    let data_ptr = unsafe { (*(*buffer).datas).data as *const u8 };
+    let maxsize = unsafe { (*(*buffer).datas).maxsize as usize };
+    if data_ptr.is_null() || maxsize != source_len {
+        eprintln!(
+            "frame buffer ({maxsize} bytes) does not match {width}x{height} {format:?} \
+             ({source_len} bytes); dropping frame"
+        );
+        return None;
+    }
+
+    let data = unsafe { std::slice::from_raw_parts(data_ptr, source_len) }.to_vec();
+    Some(RawFrame {
+        data,
+        format,
+        width,
+        height,
+        display_time,
+    })
+}
+
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 fn process_callback(stream: &Stream, user_data: &mut ListenerUserData) {
     let buffer = unsafe { stream.dequeue_raw_buffer() };
-    if !buffer.is_null() {
-        'outside: {
-            let buffer = unsafe { (*buffer).buffer };
-            if buffer.is_null() {
-                break 'outside;
-            }
-            let timestamp = unsafe { get_timestamp(buffer) };
+    if buffer.is_null() {
+        // Nothing was dequeued, so there is nothing to give back:
+        // `pw_stream_queue_buffer` dereferences its argument.
+        eprintln!("Out of buffers");
+        return;
+    }
 
-            let n_datas = unsafe { (*buffer).n_datas };
-            if n_datas < 1 {
-                break 'outside;
-            }
-
-            // `timestamp` (from spa_meta_header.pts) is a PipeWire monotonic
-            // nanosecond count since an arbitrary reference — not wall-clock.
-            // display_time's SystemTime contract is wall-clock, so we use
-            // SystemTime::now() here (matches what the macOS and Windows
-            // engines do today).  Relative frame ordering survives via
-            // channel-send order; sub-millisecond buffer timing is lost.
-            let _ = timestamp; // suppress "unused" warning until we wire pts elsewhere
-            let display_time = SystemTime::now();
-
-            let info = user_data.format;
-            let size = info.size();
-            let (width, height) = (size.width, size.height);
-            let format = info.format();
-            // Validate before allocating. Anything outside the negotiated set,
-            // or a buffer whose data plane is not exactly `w*h*bpp` (stride-
-            // padded rows would skew the image), drops the frame — never a panic
-            // on the PipeWire thread, and the buffer is re-queued below.
-            let Some((source_len, _)) = layout_lengths(format, width, height) else {
-                eprintln!("unsupported pipewire frame format ({format:?}); dropping frame");
-                break 'outside;
-            };
-            let data_ptr = unsafe { (*(*buffer).datas).data as *const u8 };
-            let maxsize = unsafe { (*(*buffer).datas).maxsize as usize };
-            if data_ptr.is_null() || maxsize != source_len {
-                eprintln!(
-                    "frame buffer ({} bytes) does not match {width}x{height} {format:?} \
-                     ({source_len} bytes); dropping frame",
-                    maxsize
-                );
-                break 'outside;
-            }
-
-            // The only work on this thread: one copy of the raw bytes, because
-            // the mapping dies at `queue_raw_buffer` below while the worker needs
-            // owned memory. Everything else — colour conversion, `Frame`
-            // construction, the downstream send — happens on the worker.
-            let data = unsafe { std::slice::from_raw_parts(data_ptr, source_len) }.to_vec();
-            let raw = RawFrame {
-                data,
-                format,
-                width,
-                height,
-                display_time,
-            };
-            // Same contract as the frame queue: bounded, drop-on-full, never
-            // block. Blocking here would stall the PipeWire loop, exactly the
-            // failure mode this split removes.
-            match user_data.raw_tx.try_send(raw) {
-                Ok(()) => {}
-                Err(mpsc::TrySendError::Full(_)) => {}
-                Err(mpsc::TrySendError::Disconnected(_)) => {
-                    eprintln!("conversion worker is gone; dropping frame");
-                }
+    // The only work on this thread: one copy of the raw bytes, because
+    // the mapping dies at `queue_raw_buffer` below while the worker needs
+    // owned memory. Everything else — colour conversion, `Frame`
+    // construction, the downstream send — happens on the worker.
+    //
+    // SAFETY: `buffer` is the live buffer just dequeued, and it is only handed
+    // back to the stream after the copy.
+    if let Some(raw) = unsafe { copy_frame((*buffer).buffer, user_data.format) } {
+        // Same contract as the frame queue: bounded, drop-on-full, never
+        // block. Blocking here would stall the PipeWire loop, exactly the
+        // failure mode this split removes.
+        match user_data.raw_tx.try_send(raw) {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(_)) => {}
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                eprintln!("conversion worker is gone; dropping frame");
             }
         }
-    } else {
-        eprintln!("Out of buffers");
     }
 
     unsafe { stream.queue_raw_buffer(buffer) };
@@ -512,8 +545,8 @@ fn pipewire_capturer(
 
     let _listener = stream
         .add_local_listener_with_user_data(user_data)
-        .state_changed(state_changed_callback)
-        .param_changed(param_changed_callback)
+        .state_changed(|_, user_data, _, new| on_state_changed(&user_data.state, new))
+        .param_changed(|_, user_data, id, param| on_param_changed(user_data, id, param))
         .process(process_callback)
         .register()?;
 
@@ -522,21 +555,7 @@ fn pipewire_capturer(
         pw::spa::param::ParamType::EnumFormat,
         pw::spa::pod::property!(FormatProperties::MediaType, Id, MediaType::Video),
         pw::spa::pod::property!(FormatProperties::MediaSubtype, Id, MediaSubtype::Raw),
-        pw::spa::pod::property!(
-            FormatProperties::VideoFormat,
-            Choice,
-            Enum,
-            Id,
-            // BGRA first: it is the layout `VideoFrame::BGRA` already wants, so
-            // a compositor that honours it (KDE and GNOME both can) costs us
-            // zero conversion work. The rest stay as fallbacks and are
-            // converted on the worker thread.
-            pw::spa::param::video::VideoFormat::BGRA,
-            pw::spa::param::video::VideoFormat::RGB,
-            pw::spa::param::video::VideoFormat::RGBA,
-            pw::spa::param::video::VideoFormat::RGBx,
-            pw::spa::param::video::VideoFormat::BGRx,
-        ),
+        pw::spa::pod::property!(FormatProperties::VideoFormat, offered_video_formats()),
         pw::spa::pod::property!(
             FormatProperties::VideoSize,
             Choice,
@@ -629,7 +648,7 @@ fn pipewire_capturer(
     // `Timeout::Infinite` is safe because every way out of this loop is an
     // explicit wakeup of the loop's eventfd: `stop_capture` calls
     // `pw_main_loop_quit` through the published pointer, and
-    // `state_changed_callback` does the same on `StreamState::Error` (the old
+    // `on_state_changed` does the same on `StreamState::Error` (the old
     // code needed the 100 ms poll to notice that at all). A `quit()` issued
     // before we get here leaves the eventfd signalled, so iterate() returns
     // immediately instead of sleeping forever. Tradeoff: we now depend on the
@@ -1088,5 +1107,170 @@ mod tests {
         state.withdraw_loop();
         assert_eq!(state.lock().loop_ptr, None);
         assert!(!state.running());
+    }
+
+    fn user_data() -> ListenerUserData {
+        let (raw_tx, _) = sync_channel(1);
+        ListenerUserData {
+            raw_tx,
+            format: Default::default(),
+            state: Arc::new(State::new()),
+        }
+    }
+
+    /// A `Format` param. The video fields are always present, so parsing a pod
+    /// that should have been ignored visibly changes the recorded format.
+    fn format_pod(media_type: MediaType, media_subtype: MediaSubtype) -> Vec<u8> {
+        let object = pw::spa::pod::object!(
+            SpaTypes::ObjectParamFormat,
+            ParamType::Format,
+            pw::spa::pod::property!(FormatProperties::MediaType, Id, media_type),
+            pw::spa::pod::property!(FormatProperties::MediaSubtype, Id, media_subtype),
+            pw::spa::pod::property!(FormatProperties::VideoFormat, Id, VideoFormat::BGRx),
+            pw::spa::pod::property!(
+                FormatProperties::VideoSize,
+                Rectangle,
+                pw::spa::utils::Rectangle {
+                    width: 640,
+                    height: 480
+                }
+            ),
+        );
+        pw::spa::pod::serialize::PodSerializer::serialize(
+            std::io::Cursor::new(Vec::new()),
+            &pw::spa::pod::Value::Object(object),
+        )
+        .expect("serializes")
+        .0
+        .into_inner()
+    }
+
+    #[test]
+    fn the_negotiated_raw_video_format_is_recorded() {
+        let mut data = user_data();
+        let bytes = format_pod(MediaType::Video, MediaSubtype::Raw);
+        on_param_changed(
+            &mut data,
+            ParamType::Format.as_raw(),
+            Pod::from_bytes(&bytes),
+        );
+        assert_eq!(data.format.format(), VideoFormat::BGRx);
+        assert_eq!(data.format.size().width, 640);
+        assert_eq!(data.format.size().height, 480);
+    }
+
+    #[test]
+    fn params_that_are_not_a_raw_video_format_are_ignored() {
+        let mut data = user_data();
+        let raw_video = format_pod(MediaType::Video, MediaSubtype::Raw);
+        on_param_changed(&mut data, ParamType::Format.as_raw(), None);
+        on_param_changed(
+            &mut data,
+            ParamType::Meta.as_raw(),
+            Pod::from_bytes(&raw_video),
+        );
+        for (media_type, media_subtype) in [
+            (MediaType::Audio, MediaSubtype::Raw),
+            (MediaType::Video, MediaSubtype::H264),
+        ] {
+            let bytes = format_pod(media_type, media_subtype);
+            on_param_changed(
+                &mut data,
+                ParamType::Format.as_raw(),
+                Pod::from_bytes(&bytes),
+            );
+        }
+        assert_eq!(data.format.format(), VideoFormat::Unknown);
+        assert_eq!(data.format.size().width, 0);
+    }
+
+    #[test]
+    fn only_an_error_state_stops_the_capture_loop() {
+        let state = State::new();
+        state.start();
+        on_state_changed(&state, StreamState::Streaming);
+        assert!(state.running());
+        on_state_changed(&state, StreamState::Error("boom".into()));
+        assert!(state.stream_failed());
+        assert!(!state.running());
+    }
+
+    #[test]
+    fn every_offered_format_can_be_converted() {
+        for format in OFFERED_VIDEO_FORMATS {
+            let (source_len, out_len) =
+                layout_lengths(format, 2, 2).unwrap_or_else(|| panic!("{format:?} has no layout"));
+            let bgra = convert_to_bgra(raw(format, 2, 2, vec![0; source_len]));
+            assert_eq!(bgra.map(|data| data.len()), Some(out_len), "{format:?}");
+        }
+    }
+
+    #[test]
+    fn the_format_choice_lists_every_offered_format_preferred_first() {
+        let pw::spa::pod::Value::Choice(pw::spa::pod::ChoiceValue::Id(choice)) =
+            offered_video_formats()
+        else {
+            panic!("expected an Id choice");
+        };
+        let pw::spa::utils::ChoiceEnum::Enum {
+            default,
+            alternatives,
+        } = choice.1
+        else {
+            panic!("expected an enum choice");
+        };
+        let offered: Vec<u32> = std::iter::once(default)
+            .chain(alternatives)
+            .map(|id| id.0)
+            .collect();
+        assert_eq!(offered, OFFERED_VIDEO_FORMATS.map(|format| format.as_raw()));
+    }
+
+    fn video_info(format: VideoFormat, width: u32, height: u32) -> spa::param::video::VideoInfoRaw {
+        let mut info = spa::param::video::VideoInfoRaw::new();
+        info.set_format(format);
+        info.set_size(pw::spa::utils::Rectangle { width, height });
+        info
+    }
+
+    /// Run `copy_frame` on a fake buffer whose single plane holds `bytes`.
+    fn copy_from(
+        bytes: &mut [u8],
+        n_datas: u32,
+        info: spa::param::video::VideoInfoRaw,
+    ) -> Option<RawFrame> {
+        // SAFETY: plain C structs for which all-zero is valid. `datas` stays
+        // valid even when `n_datas` is 0, so reading it by mistake yields a
+        // frame instead of a crash.
+        unsafe {
+            let mut plane: spa::sys::spa_data = std::mem::zeroed();
+            plane.data = bytes.as_mut_ptr().cast();
+            plane.maxsize = bytes.len() as u32;
+            let mut buffer: spa_buffer = std::mem::zeroed();
+            buffer.n_datas = n_datas;
+            buffer.datas = &mut plane;
+            copy_frame(&mut buffer, info)
+        }
+    }
+
+    #[test]
+    fn a_buffer_is_copied_out_in_the_negotiated_format() {
+        let mut bytes: Vec<u8> = (0..16).collect();
+        let frame = copy_from(&mut bytes, 1, video_info(VideoFormat::BGRx, 2, 2))
+            .expect("the plane matches the format");
+        assert_eq!(frame.data, bytes);
+        assert_eq!(frame.format, VideoFormat::BGRx);
+        assert_eq!((frame.width, frame.height), (2, 2));
+    }
+
+    #[test]
+    fn a_buffer_that_holds_no_usable_frame_is_dropped() {
+        let bgra = video_info(VideoFormat::BGRA, 2, 2);
+        assert!(unsafe { copy_frame(std::ptr::null_mut(), bgra) }.is_none());
+        assert!(copy_from(&mut [0; 16], 0, bgra).is_none(), "no planes");
+        assert!(copy_from(&mut [0; 15], 1, bgra).is_none(), "too short");
+        assert!(copy_from(&mut [0; 24], 1, bgra).is_none(), "padded rows");
+        let nv12 = video_info(VideoFormat::NV12, 2, 2);
+        assert!(copy_from(&mut [0; 16], 1, nv12).is_none(), "unsupported");
     }
 }

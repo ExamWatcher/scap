@@ -238,13 +238,13 @@ impl Stream {
     /// exception: without it the caller has nothing to connect to, so a missing
     /// or out-of-range `id` makes the whole parse return `None`.
     ///
-    /// Note this cannot be exercised without a live portal session: the shape
-    /// below follows the documented `a(ua{sv})` reply and dbus's own decoding
+    /// The shape below follows the documented `a(ua{sv})` reply and dbus's own decoding
     /// (`a{sv}` iterates as interleaved keys and values).
     pub fn from_dbus(stream: &Variant<Box<dyn RefArg>>) -> Option<Self> {
-        // `Variant::as_iter` yields the wrapped value itself, hence the double
-        // iteration: variant -> streams array -> the `(id, vardict)` tuple.
-        let mut entry = stream.as_iter()?.next()?.as_iter()?;
+        // `Variant::as_iter` yields the wrapped value itself, hence three steps:
+        // variant -> streams array -> first `(id, vardict)` tuple -> its members.
+        let streams = stream.as_iter()?.next()?;
+        let mut entry = streams.as_iter()?.next()?.as_iter()?;
         let node_id = entry.next()?.as_u64()?;
 
         let mut user_data = StreamVardict {
@@ -505,40 +505,6 @@ impl<'a> ScreenCastPortal<'a> {
             .ok_or_else(|| LinCapError::new(unsupported_kind_message(available, self.source_kind)))
     }
 
-    fn create_session_args(&self) -> arg::PropMap {
-        let mut map = arg::PropMap::new();
-        map.insert(
-            String::from("handle_token"),
-            Variant(Box::new(request_token())),
-        );
-        map.insert(
-            String::from("session_handle_token"),
-            Variant(Box::new(session_token())),
-        );
-        map
-    }
-
-    fn select_sources_args(&self) -> Result<arg::PropMap, LinCapError> {
-        let mut map = arg::PropMap::new();
-        map.insert(
-            String::from("handle_token"),
-            Variant(Box::new(request_token())),
-        );
-        // The resolved mask, not the raw `AvailableSourceTypes`: advertising
-        // every supported type is what made the picker show monitors to a
-        // caller that wanted a window.
-        map.insert(
-            String::from("types"),
-            Variant(Box::new(self.resolved_types()?)),
-        );
-        map.insert(String::from("multiple"), Variant(Box::new(false)));
-        map.insert(
-            String::from("cursor_mode"),
-            Variant(Box::new(self.cursor_mode)),
-        );
-        Ok(map)
-    }
-
     /// Wait for the `Response` signal of the request at `path`.
     ///
     /// Blocks until the portal answers or `timeout` elapses, and always reports
@@ -612,7 +578,7 @@ impl<'a> ScreenCastPortal<'a> {
     fn create_session(&self) -> Result<dbus::Path<'static>, LinCapError> {
         let request_handle = self
             .proxy
-            .create_session(self.create_session_args())
+            .create_session(create_session_args())
             .map_err(|error| LinCapError::new(format!("CreateSession failed: {error}")))?;
 
         let res =
@@ -631,7 +597,10 @@ impl<'a> ScreenCastPortal<'a> {
     fn select_sources(&self, session_handle: dbus::Path) -> Result<(), LinCapError> {
         let request_handle = self
             .proxy
-            .select_sources(session_handle, self.select_sources_args()?)
+            .select_sources(
+                session_handle,
+                select_sources_args(self.resolved_types()?, self.cursor_mode),
+            )
             .map_err(|error| LinCapError::new(format!("SelectSources failed: {error}")))?;
 
         let res = Self::handle_req_response(
@@ -682,8 +651,7 @@ impl<'a> ScreenCastPortal<'a> {
             ))
         })?;
 
-        let wanted = if mode { 2u32 } else { 1u32 };
-        if (available_modes & wanted) == wanted {
+        if let Some(wanted) = cursor_mode_for(mode, available_modes) {
             self.cursor_mode = wanted;
             return Ok(self);
         }
@@ -723,6 +691,46 @@ impl<'a> ScreenCastPortal<'a> {
         self.source_types = Some(resolved);
         Ok(self)
     }
+}
+
+/// Options for `ScreenCast.CreateSession`.
+fn create_session_args() -> arg::PropMap {
+    let mut map = arg::PropMap::new();
+    map.insert(
+        String::from("handle_token"),
+        Variant(Box::new(request_token())),
+    );
+    map.insert(
+        String::from("session_handle_token"),
+        Variant(Box::new(session_token())),
+    );
+    map
+}
+
+/// Options for `ScreenCast.SelectSources`: one source of the `source_types`
+/// kinds, captured with `cursor_mode`.
+///
+/// `source_types` is the resolved mask, not the raw `AvailableSourceTypes`:
+/// advertising every supported type is what made the picker show monitors to a
+/// caller that wanted a window.
+fn select_sources_args(source_types: u32, cursor_mode: u32) -> arg::PropMap {
+    let mut map = arg::PropMap::new();
+    map.insert(
+        String::from("handle_token"),
+        Variant(Box::new(request_token())),
+    );
+    map.insert(String::from("types"), Variant(Box::new(source_types)));
+    map.insert(String::from("multiple"), Variant(Box::new(false)));
+    map.insert(String::from("cursor_mode"), Variant(Box::new(cursor_mode)));
+    map
+}
+
+/// The portal's cursor mode bit for drawing the cursor into the stream (2,
+/// embedded) or leaving it out (1, hidden), or `None` if `available_modes`
+/// lacks it.
+fn cursor_mode_for(show_cursor: bool, available_modes: u32) -> Option<u32> {
+    let wanted = if show_cursor { 2 } else { 1 };
+    (available_modes & wanted == wanted).then_some(wanted)
 }
 
 /// Block until the `Response` callback filled `response` or `deadline` passes.
@@ -767,10 +775,9 @@ fn lock_response(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        SOURCE_TYPE_MONITOR, SOURCE_TYPE_VIRTUAL, SOURCE_TYPE_WINDOW, SourceKind,
-        describe_source_types, resolve_types, unsupported_kind_message,
-    };
+    use dbus::{Message, arg::ReadAll};
+
+    use super::*;
 
     /// Everything a portal could advertise, including bits this crate ignores.
     const ALL: u32 = SOURCE_TYPE_MONITOR | SOURCE_TYPE_WINDOW | SOURCE_TYPE_VIRTUAL;
@@ -899,5 +906,113 @@ mod tests {
 
         assert_eq!(describe_source_types(ALL), "monitor, window, virtual");
         assert_eq!(describe_source_types(0), "none (raw mask 0)");
+    }
+
+    fn option<'m>(map: &'m PropMap, key: &str) -> &'m dyn RefArg {
+        &*map
+            .get(key)
+            .unwrap_or_else(|| panic!("missing option {key:?}"))
+            .0
+    }
+
+    #[test]
+    fn a_session_request_carries_distinct_tokens() {
+        let args = create_session_args();
+        assert_eq!(args.len(), 2);
+        let request = option(&args, "handle_token").as_str().expect("a string");
+        let session = option(&args, "session_handle_token")
+            .as_str()
+            .expect("a string");
+        assert!(!request.is_empty() && !session.is_empty());
+        assert_ne!(request, session);
+    }
+
+    #[test]
+    fn a_source_request_asks_for_one_source_of_the_resolved_types() {
+        let args = select_sources_args(SOURCE_TYPE_WINDOW, 2);
+        assert_eq!(args.len(), 4);
+        assert!(option(&args, "handle_token").as_str().is_some());
+        assert_eq!(
+            option(&args, "types").as_u64(),
+            Some(u64::from(SOURCE_TYPE_WINDOW))
+        );
+        assert_eq!(option(&args, "cursor_mode").as_u64(), Some(2));
+        let multiple = option(&args, "multiple");
+        assert_eq!(multiple.arg_type(), ArgType::Boolean);
+        assert_eq!(multiple.as_i64(), Some(0));
+    }
+
+    #[test]
+    fn the_cursor_mode_follows_the_request_and_what_the_portal_offers() {
+        // Bits: 1 = hidden, 2 = embedded, 4 = metadata.
+        for (show, available, expected) in [
+            (true, 2, Some(2)),
+            (true, 7, Some(2)),
+            (false, 1, Some(1)),
+            (false, 7, Some(1)),
+            (true, 5, None),
+            (false, 6, None),
+            (true, 0, None),
+            (false, 0, None),
+        ] {
+            assert_eq!(
+                cursor_mode_for(show, available),
+                expected,
+                "show {show}, available {available}"
+            );
+        }
+    }
+
+    /// The `streams` result of `ScreenCast.Start` (`a(ua{sv})`) as it arrives
+    /// over D-Bus: one stream per node id, 1920x1080 at (10, 20).
+    fn streams(node_ids: &[u32]) -> Variant<Box<dyn RefArg>> {
+        let streams: Vec<(u32, PropMap)> = node_ids
+            .iter()
+            .map(|&id| {
+                let mut properties = PropMap::new();
+                properties.insert("position".into(), Variant(Box::new((10i32, 20i32))));
+                properties.insert("size".into(), Variant(Box::new((1920i32, 1080i32))));
+                properties.insert("source_type".into(), Variant(Box::new(1u32)));
+                (id, properties)
+            })
+            .collect();
+        Message::new_signal("/", "org.example.Test", "Streams")
+            .expect("a valid signal")
+            .append1(Variant(streams))
+            .read1()
+            .expect("a variant")
+    }
+
+    #[test]
+    fn the_first_stream_the_portal_returns_is_used() {
+        let stream = Stream::from_dbus(&streams(&[57, 99])).expect("a stream");
+        assert_eq!(stream.pw_node_id(), 57);
+        assert_eq!(stream.source_size(), Some((1920, 1080)));
+        assert_eq!(stream.source_position(), Some((10, 20)));
+        assert_eq!(stream.1.source_type, Some(1));
+    }
+
+    #[test]
+    fn no_streams_is_no_stream() {
+        assert!(Stream::from_dbus(&streams(&[])).is_none());
+    }
+
+    #[test]
+    fn a_request_response_is_read_back_from_the_signal() {
+        let mut results = PropMap::new();
+        results.insert(
+            "session_handle".into(),
+            Variant(Box::new(String::from("/session/1"))),
+        );
+        let signal = Message::new_signal("/", "org.freedesktop.portal.Request", "Response")
+            .expect("a valid signal")
+            .append2(2u32, results);
+
+        let response = Response::read(&mut signal.iter_init()).expect("reads");
+        assert_eq!(response.response, 2);
+        assert_eq!(
+            option(&response.results, "session_handle").as_str(),
+            Some("/session/1")
+        );
     }
 }

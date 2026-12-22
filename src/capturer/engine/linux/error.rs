@@ -47,3 +47,14 @@ impl<T> From<PoisonError<T>> for LinCapError {
         Self::Lock(e.to_string())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn displays_the_wrapped_message() {
+        let err = LinCapError::new(String::from("User cancelled the interaction"));
+        assert_eq!(err.to_string(), "User cancelled the interaction");
+    }
+}

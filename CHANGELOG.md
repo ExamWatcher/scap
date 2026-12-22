@@ -44,6 +44,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Prevented the portal handle token from colliding.
 - Returned an error for unexpected portal response codes instead of hitting `unreachable!()`.
 - Compared macOS version numbers numerically in `is_supported()` instead of lexicographically.
+- Linux: read the PipeWire node id from the right level of the portal's `Start` reply; every portal capture failed with "no usable stream" after the parser rewrite.
+- Linux: stopped offering RGBA to PipeWire. It has no conversion, so a compositor that picked it had every frame dropped.
+- Linux: no longer hand a null buffer back to PipeWire when it has none to give.
 
 ## [0.0.8](https://github.com/CapSoftware/scap/compare/v0.0.7...v0.0.8) - 2024-12-10
 

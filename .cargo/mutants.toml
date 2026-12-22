@@ -1,5 +1,5 @@
-# cargo-mutants configuration. Each exclusion is a mutant no test can tell apart from the original,
-# with the reason it cannot.
+# cargo-mutants configuration. Each exclusion is a mutant no unit test can tell apart from the
+# original, with the reason it cannot.
 
 exclude_re = [
     # The channel shuffles OR together bit fields that never overlap (and the opaque alpha byte),
@@ -10,4 +10,9 @@ exclude_re = [
     'frame/video\.rs:294:22: replace \* with \+ in crop_rows_into',
     # On Linux `get_output_frame_size` already answers `[0, 0]` (the portal negotiates the size).
     'capturer/engine/mod\.rs:\d+:\d+: replace get_output_frame_size -> \[u32; 2\] with \[0; 2\]',
+    # Linux: these need a live session (the PipeWire daemon, or the xdg-desktop-portal on a session
+    # bus). Their pure parts are separate functions, which are tested and not excluded.
+    'engine/linux/mod\.rs:.* (in|replace) (process_callback|pipewire_capturer|LinuxCapturer::\w+)\b',
+    'engine/linux/portal\.rs:.*impl OrgFreedesktopPortalScreenCast for blocking::Proxy',
+    'engine/linux/portal\.rs:.*ScreenCastPortal<.a>::(available_source_types|handle_req_response|create_session|select_sources|start|create_stream)\b',
 ]

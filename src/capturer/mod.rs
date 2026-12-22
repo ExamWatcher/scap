@@ -56,8 +56,9 @@ impl Resolution {
     ///
     /// Only the macOS and Windows engines need the arithmetic (Linux ignores
     /// `output_resolution`), hence the cfg: it keeps the Linux build free of a
-    /// dead-code warning without weakening either implementation.
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    /// dead-code warning without weakening either implementation. `test` is there
+    /// so the arithmetic is checked on every platform.
+    #[cfg(any(test, target_os = "macos", target_os = "windows"))]
     fn value(&self, aspect_ratio: f32) -> [u32; 2] {
         match *self {
             Resolution::_480p => [640, (640_f32 / aspect_ratio).floor() as u32],
@@ -474,5 +475,42 @@ mod tests {
     fn display_targets_enumeration_never_panics() {
         let displays = crate::get_display_targets();
         let _ = displays.len();
+    }
+
+    #[test]
+    fn a_resolution_derives_its_height_from_the_aspect_ratio() {
+        for (resolution, expected) in [
+            (Resolution::_480p, [640, 360]),
+            (Resolution::_720p, [1280, 720]),
+            (Resolution::_1080p, [1920, 1080]),
+            (Resolution::_1440p, [2560, 1440]),
+            (Resolution::_2160p, [3840, 2160]),
+            (Resolution::_4320p, [7680, 4320]),
+        ] {
+            assert_eq!(resolution.value(16.0 / 9.0), expected, "{resolution:?}");
+        }
+        assert_eq!(Resolution::_1080p.value(4.0 / 3.0), [1920, 1440]);
+    }
+
+    #[test]
+    #[should_panic(expected = "Captured")]
+    fn the_captured_resolution_has_no_fixed_value() {
+        Resolution::Captured.value(16.0 / 9.0);
+    }
+
+    #[test]
+    fn build_errors_describe_the_failure() {
+        assert_eq!(
+            CapturerBuildError::NotSupported.to_string(),
+            "Screen capturing is not supported"
+        );
+        assert_eq!(
+            CapturerBuildError::PermissionNotGranted.to_string(),
+            "Permission to capture the screen is not granted"
+        );
+        assert_eq!(
+            CapturerBuildError::Engine(String::from("stream refused")).to_string(),
+            "Capture engine error: stream refused"
+        );
     }
 }

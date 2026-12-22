@@ -197,4 +197,18 @@ mod tests {
         assert_eq!(audio.plane_data(1), &[6, 7, 8, 9, 10, 11]);
         assert_eq!(audio.plane_data(2), &[12, 13, 14, 15, 16, 17]);
     }
+
+    #[test]
+    #[should_panic(expected = "data.len() >=")]
+    fn data_shorter_than_the_declared_samples_is_rejected() {
+        AudioFrame::new(
+            AudioFormat::I16,
+            2,
+            false,
+            vec![0; 11],
+            3,
+            48_000,
+            SystemTime::UNIX_EPOCH,
+        );
+    }
 }
