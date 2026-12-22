@@ -16,10 +16,149 @@ A Rust library for high-quality screen capture that leverages native OS APIs for
 
 ## Features
 
-1. Cross-platform across Windows, Mac and Linux!
+1. Cross-platform across Windows, Mac and Linux — see [Platform support](#platform-support) for the per-OS gaps.
 2. Checks for support and recording permissions.
-3. Query list of captureable targets (displays and windows).
-4. Exclude certain targets from being captured.
+3. Queries the list of capturable targets (displays and windows) on macOS and Windows.
+4. Excludes targets from being captured on macOS.
+5. Bounded frame queue that drops the newest frame under backpressure (see [Performance](#performance)).
+
+## Platform support
+
+Linux has two capture stacks and picks one per request; every enumerated target
+records the backend that can actually capture it (`scap::LinuxBackend`).
+
+| Feature | Windows | macOS | Linux — X11 (Xorg, XWayland) | Linux — Wayland |
+| --- | --- | --- | --- | --- |
+| Display capture | ✅ | ✅ | ✅ native (`x11rb`, no portal) | ✅ via the XDG desktop portal |
+| Window capture | ✅ | ✅ | ✅ native, by window id | ✅ via the portal picker |
+| `get_all_targets()` | ✅ displays and windows | ✅ displays and windows | ✅ windows and monitors | ⚠️ windows only if the compositor exposes a toplevel protocol (see [Wayland enumeration](#wayland-enumeration-and-its-fallback)) |
+| `crop_area` | ✅ | ✅ | ✅ | ❌ not honoured |
+| `output_resolution` | ✅ | ✅ | ❌ no server-side scaler | ❌ not honoured |
+| `show_cursor` | ✅ | ✅ | ❌ a window grab cannot include the cursor | ✅ |
+| `excluded_targets` | ❌ not implemented (enumeration works, exclusion is ignored) | ✅ window targets only; display entries are ignored | ❌ nothing to exclude | ❌ nothing to exclude |
+| `captures_audio` | ✅ | ✅ | ❌ not implemented | ❌ not implemented |
+| `exclude_current_process_audio` | ❌ declared, not implemented | ❌ declared, not implemented | ❌ declared, not implemented | ❌ declared, not implemented |
+
+Linux specifics:
+
+1. **X11** (an Xorg session, or XWayland): `get_all_targets()` returns real
+   windows and monitors, and capture is native — no picker, no portal, no
+   PipeWire. A `Target::Display` grabs that RandR monitor as a rectangle of the
+   root window; a `Target::Window` grabs that window through XComposite, so it
+   keeps working when the window is partly offscreen or behind another one.
+   `target: None` grabs the whole virtual desktop (narrow it with `crop_area`).
+2. **Wayland**: a Wayland client cannot read another toplevel's pixels without
+   the compositor's consent — that is the security model, not a missing feature.
+   Window capture therefore means asking the portal for a window:
+   `Options::target = Some(Target::Window(Window::portal_window()))`. The portal
+   shows its own picker on `Capturer::build`, and a cancelled or denied picker
+   comes back as an `Err`, never a panic. Listing windows is possible only where
+   the compositor exposes a toplevel protocol — see below.
+3. Only one *portal* capturer can run per process — the session object is global.
+   X11 capturers are independent and can run side by side.
+4. X11 frames are delivered as BGRA regardless of `output_type`; the portal path
+   negotiates BGRA with the compositor and converts when it hands over something
+   else.
+
+### Wayland enumeration and its fallback
+
+Wayland has no portable way to list other applications' windows. A client sees
+toplevels only if the compositor advertises a protocol for it, so scap probes for
+the two that exist, standard first:
+
+1. `ext-foreign-toplevel-list-v1` (standardised) → `LinuxEnumeration::ForeignToplevelList`
+2. `zwlr-foreign-toplevel-management-v1` (wlroots: sway, Hyprland, niri, labwc) → `LinuxEnumeration::WlrForeignToplevel`
+
+If neither is present — which is the case for **KWin at the time of writing** —
+enumeration is impossible and `get_all_targets()` returns an empty `Vec`. Query
+the capability rather than inferring it from the empty list:
+
+```rust
+match scap::enumeration() {
+    // Windows are listed; each target says how it will be captured.
+    scap::LinuxEnumeration::ForeignToplevelList
+    | scap::LinuxEnumeration::WlrForeignToplevel => {
+        for target in scap::get_all_targets() { /* show a picker of our own */ }
+    }
+    // X11 only: windows and monitors, capturable by id.
+    scap::LinuxEnumeration::X11Only => { /* ... */ }
+    // No enumeration: let the portal choose. Capture still works.
+    scap::LinuxEnumeration::PortalOnly => {
+        // Options { target: Some(Target::Window(Window::portal_window())) , .. }
+    }
+}
+```
+
+**Enumeration and capture are independent.** Losing enumeration never loses the
+ability to capture a window: the portal's own picker enumerates privileged, on
+the compositor's behalf, and hands back a stream of whatever the user picks. What
+you lose is *targeting* — you can no longer name the window, so you cannot verify
+that what was captured is what was requested. Treat a picker result as
+unverified, not as confirmation.
+
+Wayland entries from `get_all_targets()` carry `backend: LinuxBackend::Portal`
+and `raw_handle: 0`: `title`/`app_id` are metadata for your own UI, and capture
+goes through the picker. Their `id` is a hash of the toplevel identifier, stable
+only within a session and never usable to request a capture.
+
+Wayland enumeration needs the three wayland crates and a `libwayland` build
+dependency; it is behind the `wayland-enum` feature (on by default). Disable it
+with `--no-default-features` on systems without Wayland headers — capture is
+unaffected.
+
+Capturing a specific window on Linux:
+
+```rust
+use scap::capturer::{Capturer, Options};
+use scap::{LinuxBackend, Target};
+
+// X11: pick a window out of the enumeration and capture exactly that one.
+let window = scap::get_all_targets()
+    .into_iter()
+    .find_map(|target| match target {
+        Target::Window(window) if window.backend == LinuxBackend::X11 => Some(window),
+        _ => None,
+    });
+
+// Wayland: no window can be named, so ask the portal picker for one instead.
+let target = match window {
+    Some(window) => Target::Window(window),
+    None => Target::Window(scap::Window::portal_window()),
+};
+
+let capturer = Capturer::build(Options { target: Some(target), ..Default::default() })?;
+```
+
+Windows dirty-region capture is not enabled yet.
+
+## Performance
+
+1. Every engine pushes into a small fixed-size queue and drops the newest frame when it is full, so a consumer slower than the frame rate cannot grow memory without limit (worst case is a couple of frames, ~17 MB at 1080p BGRA).
+2. Slow consumers should call `try_latest_video_frame()`, which drains the queue and returns only the newest video frame instead of working through a backlog.
+3. Frames are normalised to BGRA inside each platform's capture path, and the work is done off the OS callback thread where the platform allows it.
+4. `Options.fps == 0` means "unthrottled / OS default" on all three engines.
+
+## Profiling
+
+The frame hot path (color conversion and cropping) is pure CPU work on every
+captured frame, so it has a display-free harness you can run anywhere:
+
+```bash
+# ms/frame and GB/s per converter, no extra dependencies
+cargo run --release --example profile_frames
+
+# the same workload with a per-function hotpath report (calls, avg, P95,
+# allocation bytes, threads, RSS) printed on exit
+cargo run --release --example profile_frames --features hotpath,hotpath-alloc
+```
+
+[`hotpath`](https://hotpath.rs) is an optional dependency: with the feature off
+it is not compiled at all, so library consumers pay nothing. The per-frame entry
+points of all three engines (`on_frame_arrived`, `process_sample_buffer`,
+`process_callback`) and the bounded frame queue are instrumented behind it, so
+`cargo run --release --features hotpath` on the demo binary profiles a real
+capture session — including queue depth and send-to-receive latency, which is
+what tells you whether `FRAME_QUEUE_CAP` is the right bound.
 
 ## Contributing
 
@@ -36,15 +175,15 @@ If you want to contribute code, here's a quick primer:
 
 ```rust
 use scap::{
-    capturer::{Point, Area, Size, Capturer, Options},
-    frame::Frame,
+    capturer::{Area, Capturer, Options, Point, Resolution, Size},
+    frame::{Frame, FrameType, VideoFrame},
 };
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Check if the platform is supported
     if !scap::is_supported() {
         println!("❌ Platform not supported");
-        return;
+        return Ok(());
     }
 
     // Check if we have permission to capture screen
@@ -53,11 +192,14 @@ fn main() {
         println!("❌ Permission not granted. Requesting permission...");
         if !scap::request_permission() {
             println!("❌ Permission denied");
-            return;
+            return Ok(());
         }
     }
 
-    // Get recording targets
+    // Get recording targets.
+    // macOS and Windows only: Linux has no enumeration and returns an empty
+    // `Vec` here (the display is chosen in the portal picker at build time),
+    // and macOS returns nothing until screen recording has been granted.
     let targets = scap::get_all_targets();
     println!("Targets: {:?}", targets);
 
@@ -66,13 +208,16 @@ fn main() {
 
     // Create Options
     let options = Options {
-        fps: 60,
+        fps: 60,      // 0 means "unthrottled / OS default" on every engine
         target: None, // None captures the primary display
         show_cursor: true,
         show_highlight: true,
+        // macOS only, and only window targets are matched today
         excluded_targets: None,
-        output_type: scap::frame::FrameType::BGRAFrame,
-        output_resolution: scap::capturer::Resolution::_720p,
+        output_type: FrameType::BGRAFrame,
+        // Accepted but not honoured on Linux yet
+        output_resolution: Resolution::_720p,
+        // Accepted but not honoured on Linux yet
         crop_area: Some(Area {
             origin: Point { x: 0.0, y: 0.0 },
             size: Size {
@@ -80,20 +225,38 @@ fn main() {
                 height: 1000.0,
             },
         }),
+        captures_audio: false,
+        // Declared but not implemented: nothing is excluded today
+        exclude_current_process_audio: false,
         ..Default::default()
     };
 
-    // Create Capturer
-    let mut capturer = Capturer::build(options).unwrap();
+    // Create Capturer.
+    // On Linux this is what opens the xdg-desktop-portal screen picker; a
+    // cancelled picker comes back as an `Err`.
+    let mut capturer = Capturer::build(options)?;
 
-    // Start Capture
-    capturer.start_capture();
+    // Start Capture. A denied permission is reported here as an `Err`, not a
+    // panic.
+    capturer.start_capture()?;
 
-    let mut input = String::new();
-    std::io::stdin().read_line(&mut input).unwrap();
+    // Frames arrive on a bounded queue: consume them as fast as you can, or
+    // use `capturer.try_latest_video_frame()` to always take the newest one.
+    for _ in 0..10 {
+        match capturer.get_next_frame()? {
+            Frame::Video(VideoFrame::BGRA(frame)) => {
+                println!("BGRA frame {}x{}", frame.width, frame.height);
+            }
+            Frame::Video(_) => println!("Non-BGRA frame"),
+            Frame::Audio(_) => continue,
+        }
+    }
 
-    // Stop Capture
+    // Stop Capture. Stopping twice is a no-op, and dropping the capturer also
+    // stops capture.
     capturer.stop_capture();
+
+    Ok(())
 }
 ```
 

@@ -1,0 +1,13 @@
+# cargo-mutants configuration. Each exclusion is a mutant no test can tell apart from the original,
+# with the reason it cannot.
+
+exclude_re = [
+    # The channel shuffles OR together bit fields that never overlap (and the opaque alpha byte),
+    # so `^` computes exactly what `|` does.
+    'frame/video\.rs:.*replace \| with \^ in (rgb_to_bgra|xbgr_to_bgra|bgrx_to_bgra|bgra_to_rgb)_word',
+    # `crop_rows_into`'s `dst.reserve(copy * height)`: a different reservation changes capacity,
+    # never contents.
+    'frame/video\.rs:294:22: replace \* with \+ in crop_rows_into',
+    # On Linux `get_output_frame_size` already answers `[0, 0]` (the portal negotiates the size).
+    'capturer/engine/mod\.rs:\d+:\d+: replace get_output_frame_size -> \[u32; 2\] with \[0; 2\]',
+]

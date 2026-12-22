@@ -13,7 +13,7 @@ pub fn has_permission() -> bool {
     return mac::has_permission();
 
     #[cfg(target_os = "windows")]
-    return true;
+    return win::has_permission();
 
     #[cfg(target_os = "linux")]
     return linux::has_permission();
@@ -24,13 +24,11 @@ pub fn request_permission() -> bool {
     #[cfg(target_os = "macos")]
     return mac::request_permission();
 
-    // assume windows to be true
     #[cfg(target_os = "windows")]
-    return true;
+    return win::request_permission();
 
-    // TODO: check if linux has permission system
     #[cfg(target_os = "linux")]
-    return true;
+    return linux::request_permission();
 }
 
 /// Checks if scap is supported on the current system

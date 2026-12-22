@@ -1,11 +1,12 @@
 use std::{
     mem::size_of,
     sync::{
-        atomic::{AtomicBool, AtomicU8},
-        mpsc::{self, sync_channel, SyncSender},
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, SyncSender, sync_channel},
     },
     thread::JoinHandle,
-    time::{Duration, SystemTime},
+    time::SystemTime,
 };
 
 use pipewire as pw;
@@ -16,13 +17,13 @@ use pw::{
     spa::{
         self,
         param::{
+            ParamType,
             format::{FormatProperties, MediaSubtype, MediaType},
             video::VideoFormat,
-            ParamType,
         },
         pod::{Pod, Property},
         sys::{
-            spa_buffer, spa_meta_header, SPA_META_Header, SPA_PARAM_META_size, SPA_PARAM_META_type,
+            SPA_META_Header, SPA_PARAM_META_size, SPA_PARAM_META_type, spa_buffer, spa_meta_header,
         },
         utils::{Direction, SpaTypes},
     },
@@ -30,22 +31,197 @@ use pw::{
 };
 
 use crate::{
-    capturer::Options,
-    frame::{BGRxFrame, Frame, RGBFrame, RGBxFrame, VideoFrame, XBGRFrame},
+    capturer::{FrameSender, Options},
+    frame::{BGRAFrame, Frame, VideoFrame},
 };
 
-use self::{error::LinCapError, portal::ScreenCastPortal};
+use self::{
+    error::LinCapError,
+    portal::{ScreenCastPortal, SourceKind},
+};
 
 mod error;
 mod portal;
+mod x11;
 
-static CAPTURER_STATE: AtomicU8 = AtomicU8::new(0);
-static STREAM_STATE_CHANGED_TO_ERROR: AtomicBool = AtomicBool::new(false);
+/// Depth of the raw-frame hand-off between the PipeWire loop thread and the
+/// conversion worker. Two is enough to keep one frame in flight while another
+/// drains, and it bounds the memory a lagging worker can pin (a 4K BGRA frame
+/// is ~33 MB, so this is deliberately small).
+const RAW_QUEUE_CAP: usize = 2;
+
+/// Per-capturer shared state.
+///
+/// Everything the PipeWire loop thread, the conversion worker and the owning
+/// `LinuxCapturer` have to agree on lives in one `Arc` instead of a pair of
+/// process-wide statics. That matters twice over: two capturers can never see
+/// each other's flags, and a stop/start cycle starts from a clean slate instead
+/// of inheriting the previous cycle's "stream errored" bit. (The one-capturer
+/// limit that remains is the portal's, not the engine's.)
+struct State {
+    phase: Mutex<Phase>,
+    /// Signalled on every `Phase` change. This is the start/stop handshake that
+    /// replaces the old `while state == 0 { sleep(10ms) }` busy-wait: startup
+    /// costs zero wakeups and shutdown is immediate.
+    changed: Condvar,
+    /// Set by `state_changed_callback` when PipeWire reports `StreamState::Error`.
+    stream_error: AtomicBool,
+}
+
+struct Phase {
+    /// `start_capture` was called.
+    started: bool,
+    /// `stop_capture` was called (or the loop thread is already tearing down).
+    stop: bool,
+    /// Raw `pw_main_loop` pointer while the loop thread owns a live one.
+    ///
+    /// Stored as `usize` because `MainLoopBox` is neither `Send` nor `Sync`; the
+    /// only thing ever done with it is the non-blocking, thread-safe
+    /// `pw_main_loop_quit` (it just signals the loop's eventfd). It is published
+    /// and withdrawn under `phase`, and readers dereference it only while
+    /// holding that same lock, so the loop thread can never have destroyed the
+    /// main loop in between.
+    loop_ptr: Option<usize>,
+}
+
+impl State {
+    fn new() -> Self {
+        Self {
+            phase: Mutex::new(Phase {
+                started: false,
+                stop: false,
+                loop_ptr: None,
+            }),
+            changed: Condvar::new(),
+            stream_error: AtomicBool::new(false),
+        }
+    }
+
+    /// Lock `phase`, recovering from poisoning instead of panicking: a panic on
+    /// the PipeWire thread must not cascade into a panic in `stop_capture`.
+    fn lock(&self) -> std::sync::MutexGuard<'_, Phase> {
+        self.phase
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn notify(&self) {
+        self.changed.notify_all();
+    }
+
+    /// Park the loop thread until `start_capture` or `stop_capture` runs.
+    fn wait_for_start(&self) {
+        let mut phase = self.lock();
+        while !phase.started && !phase.stop {
+            phase = self
+                .changed
+                .wait(phase)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    /// Should the main loop keep iterating?
+    fn running(&self) -> bool {
+        let phase = self.lock();
+        phase.started && !phase.stop
+    }
+
+    fn stream_failed(&self) -> bool {
+        self.stream_error.load(Ordering::Relaxed)
+    }
+
+    /// Publish the main loop so `stop_capture` / `signal_stream_error` can wake a
+    /// blocked `iterate()`. Called by the loop thread once the stream exists.
+    fn publish_loop(&self, ptr: usize) {
+        self.lock().loop_ptr = Some(ptr);
+    }
+
+    /// Withdraw the main loop *before* the `MainLoopBox` is dropped. Runs on the
+    /// loop thread, from a `Drop` guard so that early returns and panics cannot
+    /// leave a dangling pointer behind.
+    fn withdraw_loop(&self) {
+        let mut phase = self.lock();
+        phase.loop_ptr = None;
+        phase.stop = true;
+        drop(phase);
+        self.notify();
+    }
+
+    /// `start_capture`: hand control to the loop thread.
+    fn start(&self) {
+        self.lock().started = true;
+        self.notify();
+    }
+
+    /// `stop_capture`: ask the loop thread to finish and wake it immediately.
+    fn request_stop(&self) {
+        let mut phase = self.lock();
+        phase.stop = true;
+        quit_if_published(&phase);
+        drop(phase);
+        self.notify();
+    }
+
+    /// Record a PipeWire stream error and leave the main loop. Previously this
+    /// was only *observed* by a 100 ms poll; now the loop is woken at once, so
+    /// `Timeout::Infinite` cannot hang on a dead stream.
+    fn signal_stream_error(&self) {
+        self.stream_error.store(true, Ordering::Relaxed);
+        let mut phase = self.lock();
+        phase.stop = true;
+        quit_if_published(&phase);
+        drop(phase);
+        self.notify();
+    }
+}
+
+/// Ask the published main loop to leave `iterate()`.
+///
+/// Takes the guard rather than the pointer so the borrow checker ties the call
+/// to a held `Phase` lock: the loop thread withdraws the pointer under that same
+/// lock before destroying the main loop, so the pointer cannot go stale here.
+/// `quit()` only signals the loop's eventfd, so it never blocks — holding the
+/// lock across it keeps the section short.
+fn quit_if_published(phase: &Phase) {
+    if let Some(ptr) = phase.loop_ptr {
+        // SAFETY: see `Phase::loop_ptr` — published by the loop thread, read
+        // only under `Phase`'s lock, and never destroyed while it is published.
+        unsafe { quit_main_loop(ptr) };
+    }
+}
+
+/// Wake a blocked `iterate()` on the main loop at `ptr`.
+///
+/// # Safety
+/// `ptr` must be a live `pw_main_loop` published under `State::phase` and only
+/// read while that lock is held (see `Phase::loop_ptr`).
+unsafe fn quit_main_loop(ptr: usize) {
+    // `MainLoop` is `#[repr(transparent)]` over `pw_sys::pw_main_loop`, so the
+    // raw pointer cast back to `&MainLoop` is the same trick the pipewire crate
+    // uses internally for `Loop`. `pw_main_loop_quit` only signals the loop's
+    // eventfd: it takes no callback context, blocks on nothing and is safe to
+    // call from any thread — that is what lets `stop_capture` return promptly
+    // instead of waiting for a poll timeout.
+    let main_loop = unsafe { &*(ptr as *const pw::main_loop::MainLoop) };
+    main_loop.quit();
+}
+
+/// Guards the published main-loop pointer: dropped (including while unwinding)
+/// before the `MainLoopBox` itself, because it is declared after it.
+struct LoopGuard<'a>(&'a State);
+
+impl Drop for LoopGuard<'_> {
+    fn drop(&mut self) {
+        self.0.withdraw_loop();
+    }
+}
 
 #[derive(Clone)]
 struct ListenerUserData {
-    pub tx: mpsc::Sender<Frame>,
+    /// Hand-off to the conversion worker; bounded, never blocked on.
+    pub raw_tx: SyncSender<RawFrame>,
     pub format: spa::param::video::VideoInfoRaw,
+    pub state: Arc<State>,
 }
 
 fn param_changed_callback(
@@ -69,22 +245,29 @@ fn param_changed_callback(
         return;
     }
 
-    user_data
-        .format
-        .parse(param)
-        // TODO: Tell library user of the error
-        .expect("Failed to parse format parameter");
+    // Parse into a copy and commit only on success. `VideoInfoRaw::parse`
+    // writes through `&mut self`, so applying it in place would leave a
+    // half-parsed format behind on a malformed param; instead we keep the last
+    // format we understood and keep serving frames in it. Never panic here:
+    // this runs on the PipeWire loop thread.
+    let mut candidate = user_data.format;
+    match candidate.parse(param) {
+        Ok(_) => user_data.format = candidate,
+        Err(error) => {
+            eprintln!("pipewire: could not parse format param ({error:?}); keeping previous format")
+        }
+    }
 }
 
 fn state_changed_callback(
     _stream: &Stream,
-    _user_data: &mut ListenerUserData,
+    user_data: &mut ListenerUserData,
     _old: StreamState,
     new: StreamState,
 ) {
     if let StreamState::Error(e) = new {
         eprintln!("pipewire: State changed to error({e})");
-        STREAM_STATE_CHANGED_TO_ERROR.store(true, std::sync::atomic::Ordering::Relaxed);
+        user_data.state.signal_stream_error();
     }
 }
 
@@ -111,6 +294,117 @@ unsafe fn get_timestamp(buffer: *mut spa_buffer) -> i64 {
     }
 }
 
+/// Bytes needed for one tightly packed frame in `format`, plus the size of the
+/// BGRA frame we will hand downstream.
+///
+/// `None` for a layout we cannot convert, or for nonsense dimensions: the caller
+/// drops the frame rather than guessing an allocation size. This is the length
+/// gate that runs *before* the single allocation we make per frame.
+fn layout_lengths(format: VideoFormat, width: u32, height: u32) -> Option<(usize, usize)> {
+    let bytes_per_pixel = match format {
+        VideoFormat::BGRA | VideoFormat::RGBx | VideoFormat::BGRx | VideoFormat::xBGR => 4,
+        VideoFormat::RGB => 3,
+        _ => return None,
+    };
+    // Also reject dimensions that cannot round-trip to the `i32` width/height
+    // fields of `BGRAFrame`; a compositor never serves these, so dropping beats
+    // a silently negative size downstream.
+    if width == 0 || height == 0 || width > i32::MAX as u32 || height > i32::MAX as u32 {
+        return None;
+    }
+    let pixels = (width as usize).checked_mul(height as usize)?;
+    Some((pixels.checked_mul(bytes_per_pixel)?, pixels * 4))
+}
+
+/// One frame copied out of a mapped PipeWire buffer, still in the negotiated
+/// layout. Conversion happens on the worker thread.
+struct RawFrame {
+    data: Vec<u8>,
+    format: VideoFormat,
+    width: u32,
+    height: u32,
+    display_time: SystemTime,
+}
+
+/// Convert one copied raw frame to BGRA: one allocation, one pass.
+///
+/// `process_callback` already validated the source length against the layout,
+/// so the output capacity is known up front and the `*_into` helpers append
+/// without ever reallocating. `BGRA` is passed straight through: the copy out of
+/// the mapped buffer is the only copy that frame needs.
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
+fn convert_to_bgra(raw: RawFrame) -> Option<Vec<u8>> {
+    let (_, out_len) = layout_lengths(raw.format, raw.width, raw.height)?;
+    let RawFrame { data, format, .. } = raw;
+    let bgra = match format {
+        // Identity: the compositor served exactly what `VideoFrame::BGRA`
+        // wants, so the mandatory copy becomes the result and a whole
+        // full-frame pass disappears.
+        VideoFormat::BGRA => data,
+        VideoFormat::RGBx => {
+            let mut out = Vec::with_capacity(out_len);
+            crate::frame::rgbx_to_bgra_into(&data, &mut out);
+            out
+        }
+        VideoFormat::RGB => {
+            let mut out = Vec::with_capacity(out_len);
+            crate::frame::rgb_to_bgra_into(&data, &mut out);
+            out
+        }
+        VideoFormat::xBGR => {
+            let mut out = Vec::with_capacity(out_len);
+            crate::frame::xbgr_to_bgra_into(&data, &mut out);
+            out
+        }
+        VideoFormat::BGRx => {
+            let mut out = Vec::with_capacity(out_len);
+            crate::frame::bgrx_to_bgra_into(&data, &mut out);
+            out
+        }
+        // `layout_lengths` rejected everything else above.
+        _ => return None,
+    };
+    // Drop rather than forward a short/long frame if a helper ever disagreed
+    // with `out_len`: a consumer indexing this data would panic otherwise.
+    (bgra.len() == out_len).then_some(bgra)
+}
+
+/// The conversion worker: owns all the per-pixel work and the frame send.
+///
+/// Runs off the PipeWire loop thread so a slow conversion can never stall the
+/// loop and starve it of buffers ("Out of buffers"). Retires when `recv()`
+/// returns `Err`, i.e. once the loop thread (the only raw sender) is gone.
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
+fn conversion_worker(rx: Receiver<RawFrame>, tx: FrameSender) {
+    while let Ok(raw) = rx.recv() {
+        let (width, height, display_time) = (raw.width, raw.height, raw.display_time);
+        let Some(data) = convert_to_bgra(raw) else {
+            eprintln!("frame format/size mismatch; dropping frame");
+            continue;
+        };
+        let frame = Frame::Video(VideoFrame::BGRA(BGRAFrame {
+            display_time,
+            width: width as i32,
+            height: height as i32,
+            data,
+        }));
+        // Bounded queue: `try_send` + drop-on-full so a slow consumer can never
+        // OOM. PipeWire's `VideoMaxFramerate` is advisory and the compositor may
+        // ignore it, so this drop is the real guard. `Full` is silent (expected
+        // when behind); `Disconnected` means nobody is listening any more, so we
+        // stop instead of converting frames for a dead receiver.
+        match tx.try_send(frame) {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(_)) => {}
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                eprintln!("frame receiver disconnected");
+                break;
+            }
+        }
+    }
+}
+
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 fn process_callback(stream: &Stream, user_data: &mut ListenerUserData) {
     let buffer = unsafe { stream.dequeue_raw_buffer() };
     if !buffer.is_null() {
@@ -123,16 +417,8 @@ fn process_callback(stream: &Stream, user_data: &mut ListenerUserData) {
 
             let n_datas = unsafe { (*buffer).n_datas };
             if n_datas < 1 {
-                return;
+                break 'outside;
             }
-            let frame_size = user_data.format.size();
-            let frame_data: Vec<u8> = unsafe {
-                std::slice::from_raw_parts(
-                    (*(*buffer).datas).data as *mut u8,
-                    (*(*buffer).datas).maxsize as usize,
-                )
-                .to_vec()
-            };
 
             // `timestamp` (from spa_meta_header.pts) is a PipeWire monotonic
             // nanosecond count since an arbitrary reference — not wall-clock.
@@ -143,34 +429,50 @@ fn process_callback(stream: &Stream, user_data: &mut ListenerUserData) {
             let _ = timestamp; // suppress "unused" warning until we wire pts elsewhere
             let display_time = SystemTime::now();
 
-            if let Err(e) = match user_data.format.format() {
-                VideoFormat::RGBx => user_data.tx.send(Frame::Video(VideoFrame::RGBx(RGBxFrame {
-                    display_time,
-                    width: frame_size.width as i32,
-                    height: frame_size.height as i32,
-                    data: frame_data,
-                }))),
-                VideoFormat::RGB => user_data.tx.send(Frame::Video(VideoFrame::RGB(RGBFrame {
-                    display_time,
-                    width: frame_size.width as i32,
-                    height: frame_size.height as i32,
-                    data: frame_data,
-                }))),
-                VideoFormat::xBGR => user_data.tx.send(Frame::Video(VideoFrame::XBGR(XBGRFrame {
-                    display_time,
-                    width: frame_size.width as i32,
-                    height: frame_size.height as i32,
-                    data: frame_data,
-                }))),
-                VideoFormat::BGRx => user_data.tx.send(Frame::Video(VideoFrame::BGRx(BGRxFrame {
-                    display_time,
-                    width: frame_size.width as i32,
-                    height: frame_size.height as i32,
-                    data: frame_data,
-                }))),
-                _ => panic!("Unsupported frame format received"),
-            } {
-                eprintln!("{e}");
+            let info = user_data.format;
+            let size = info.size();
+            let (width, height) = (size.width, size.height);
+            let format = info.format();
+            // Validate before allocating. Anything outside the negotiated set,
+            // or a buffer whose data plane is not exactly `w*h*bpp` (stride-
+            // padded rows would skew the image), drops the frame — never a panic
+            // on the PipeWire thread, and the buffer is re-queued below.
+            let Some((source_len, _)) = layout_lengths(format, width, height) else {
+                eprintln!("unsupported pipewire frame format ({format:?}); dropping frame");
+                break 'outside;
+            };
+            let data_ptr = unsafe { (*(*buffer).datas).data as *const u8 };
+            let maxsize = unsafe { (*(*buffer).datas).maxsize as usize };
+            if data_ptr.is_null() || maxsize != source_len {
+                eprintln!(
+                    "frame buffer ({} bytes) does not match {width}x{height} {format:?} \
+                     ({source_len} bytes); dropping frame",
+                    maxsize
+                );
+                break 'outside;
+            }
+
+            // The only work on this thread: one copy of the raw bytes, because
+            // the mapping dies at `queue_raw_buffer` below while the worker needs
+            // owned memory. Everything else — colour conversion, `Frame`
+            // construction, the downstream send — happens on the worker.
+            let data = unsafe { std::slice::from_raw_parts(data_ptr, source_len) }.to_vec();
+            let raw = RawFrame {
+                data,
+                format,
+                width,
+                height,
+                display_time,
+            };
+            // Same contract as the frame queue: bounded, drop-on-full, never
+            // block. Blocking here would stall the PipeWire loop, exactly the
+            // failure mode this split removes.
+            match user_data.raw_tx.try_send(raw) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(_)) => {}
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    eprintln!("conversion worker is gone; dropping frame");
+                }
             }
         }
     } else {
@@ -183,17 +485,19 @@ fn process_callback(stream: &Stream, user_data: &mut ListenerUserData) {
 // TODO: Format negotiation
 fn pipewire_capturer(
     options: Options,
-    tx: mpsc::Sender<Frame>,
+    raw_tx: SyncSender<RawFrame>,
     ready_sender: &SyncSender<bool>,
     stream_id: u32,
+    state: Arc<State>,
 ) -> Result<(), LinCapError> {
     let mainloop = MainLoopBox::new(None)?;
     let context = ContextBox::new(mainloop.loop_(), None)?;
     let core = context.connect(None)?;
 
     let user_data = ListenerUserData {
-        tx,
+        raw_tx,
         format: Default::default(),
+        state: state.clone(),
     };
 
     let stream = pw::stream::StreamBox::new(
@@ -207,7 +511,7 @@ fn pipewire_capturer(
     )?;
 
     let _listener = stream
-        .add_local_listener_with_user_data(user_data.clone())
+        .add_local_listener_with_user_data(user_data)
         .state_changed(state_changed_callback)
         .param_changed(param_changed_callback)
         .process(process_callback)
@@ -223,6 +527,11 @@ fn pipewire_capturer(
             Choice,
             Enum,
             Id,
+            // BGRA first: it is the layout `VideoFrame::BGRA` already wants, so
+            // a compositor that honours it (KDE and GNOME both can) costs us
+            // zero conversion work. The rest stay as fallbacks and are
+            // converted on the worker thread.
+            pw::spa::param::video::VideoFormat::BGRA,
             pw::spa::param::video::VideoFormat::RGB,
             pw::spa::param::video::VideoFormat::RGBA,
             pw::spa::param::video::VideoFormat::RGBx,
@@ -253,7 +562,9 @@ fn pipewire_capturer(
             FormatProperties::VideoMaxFramerate,
             Fraction,
             pw::spa::utils::Fraction {
-                num: options.fps,
+                // fps == 0 means "OS default" (matches win/mac guards);
+                // never advertise 0/1 to the compositor.
+                num: options.fps.max(1),
                 denom: 1
             }
         ),
@@ -285,10 +596,14 @@ fn pipewire_capturer(
     .0
     .into_inner();
 
-    let mut params = [
-        pw::spa::pod::Pod::from_bytes(&values).unwrap(),
-        pw::spa::pod::Pod::from_bytes(&metas_values).unwrap(),
-    ];
+    // `from_bytes` is `Option`, not `Result`: a rejected pod means the
+    // serializer produced something the parser will not accept. That is a
+    // setup failure to report, never a panic on the PipeWire thread.
+    let format_pod = pw::spa::pod::Pod::from_bytes(&values)
+        .ok_or_else(|| LinCapError::new("serialized format pod is invalid".to_owned()))?;
+    let metas_pod = pw::spa::pod::Pod::from_bytes(&metas_values)
+        .ok_or_else(|| LinCapError::new("serialized metas pod is invalid".to_owned()))?;
+    let mut params = [format_pod, metas_pod];
 
     stream.connect(
         Direction::Input,
@@ -297,20 +612,32 @@ fn pipewire_capturer(
         &mut params,
     )?;
 
+    // Publish the main loop *before* reporting readiness so `stop_capture` can
+    // always wake us, then hand the pointer back through a guard so every exit
+    // path (early return, error, panic) withdraws it before `mainloop` drops.
+    state.publish_loop(mainloop.as_raw_ptr() as usize);
+    let _loop_guard = LoopGuard(&state);
+
     ready_sender.send(true)?;
 
-    while CAPTURER_STATE.load(std::sync::atomic::Ordering::Relaxed) == 0 {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    // Handshake instead of the old 10 ms polling loop: park here with zero
+    // wakeups until `start_capture` (or `stop_capture`).
+    state.wait_for_start();
 
     let pw_loop = mainloop.loop_();
 
-    // User has called Capturer::start() and we start the main loop
-    while CAPTURER_STATE.load(std::sync::atomic::Ordering::Relaxed) == 1
-        && /* If the stream state got changed to `Error`, we exit. TODO: tell user that we exited */
-          !STREAM_STATE_CHANGED_TO_ERROR.load(std::sync::atomic::Ordering::Relaxed)
-    {
-        pw_loop.iterate(pw::loop_::Timeout::Finite(Duration::from_millis(100)));
+    // `Timeout::Infinite` is safe because every way out of this loop is an
+    // explicit wakeup of the loop's eventfd: `stop_capture` calls
+    // `pw_main_loop_quit` through the published pointer, and
+    // `state_changed_callback` does the same on `StreamState::Error` (the old
+    // code needed the 100 ms poll to notice that at all). A `quit()` issued
+    // before we get here leaves the eventfd signalled, so iterate() returns
+    // immediately instead of sleeping forever. Tradeoff: we now depend on the
+    // quit() path being reachable; if a future pipewire version made that
+    // unsafe from another thread, the fallback is `Timeout::Finite(20ms)` at
+    // the cost of ~50 wakeups/s while capturing.
+    while state.running() && !state.stream_failed() {
+        pw_loop.iterate(pw::loop_::Timeout::Infinite);
     }
 
     Ok(())
@@ -318,60 +645,448 @@ fn pipewire_capturer(
 
 pub struct LinuxCapturer {
     capturer_join_handle: Option<JoinHandle<Result<(), LinCapError>>>,
+    /// Owns the conversion worker; joined after the loop thread so the worker's
+    /// `recv()` has already been disconnected by then.
+    worker_join_handle: Option<JoinHandle<()>>,
+    /// Per-instance state shared with the loop thread (see `State`).
+    state: Arc<State>,
     // The pipewire stream is deleted when the connection is dropped.
     // That's why we keep it alive
     _connection: dbus::blocking::Connection,
 }
 
 impl LinuxCapturer {
-    // TODO: Error handling
-    pub fn new(options: &Options, tx: mpsc::Sender<Frame>) -> Self {
-        let connection =
-            dbus::blocking::Connection::new_session().expect("Failed to create dbus connection");
+    /// Open the portal ScreenCast session and start the PipeWire thread.
+    ///
+    /// Blocking: `create_stream` shows the system's screen picker and waits for the
+    /// user (the portal answers cancel as an error, after its own timeout if ignored).
+    /// Every failure — no D-Bus session, unsupported cursor mode, a denied or
+    /// cancelled picker, a dead setup thread — is an `Err`, never a panic, so the
+    /// caller decides whether and when to re-prompt. Call on a thread that may block;
+    /// at most one capturer runs per process (the portal session below is global).
+    pub fn new(options: &Options, tx: FrameSender) -> Result<Self, LinCapError> {
+        let connection = dbus::blocking::Connection::new_session().map_err(|error| {
+            LinCapError::new(format!("could not open a D-Bus session: {error}"))
+        })?;
+        // What the picker should offer. A portal-backed `Target::Window` means
+        // "let the user pick a window", so the picker must list windows; asking
+        // for a display narrows it to screens. `Either` (no target) keeps the
+        // historical behaviour. If the portal cannot satisfy the request,
+        // `source_kind` fails loudly instead of silently capturing a screen the
+        // caller did not ask for.
         let stream_id = ScreenCastPortal::new(&connection)
-            .show_cursor(options.show_cursor)
-            .expect("Unsupported cursor mode")
+            .show_cursor(options.show_cursor)?
+            .source_kind(portal_source_kind(options))?
             .create_stream()
-            .expect("Failed to get screencast stream")
+            .map_err(|error| {
+                LinCapError::new(format!(
+                    "screen-cast session failed (denied or cancelled?): {error}"
+                ))
+            })?
             .pw_node_id();
+
+        let state = Arc::new(State::new());
+
+        // Built here rather than inside the PipeWire thread so the handle is
+        // reachable from `stop_capture`; state (engine) lives in this struct, so
+        // start/stop cycles no longer share process-wide flags.
+        let (raw_tx, raw_rx) = sync_channel(RAW_QUEUE_CAP);
+        let worker_join_handle = std::thread::Builder::new()
+            .name("scap-linux-bgra".to_owned())
+            .spawn(move || conversion_worker(raw_rx, tx))
+            .map_err(|error| {
+                LinCapError::new(format!("could not spawn conversion worker: {error}"))
+            })?;
 
         // TODO: Fix this hack
         let options = options.clone();
         let (ready_sender, ready_recv) = sync_channel(1);
-        let capturer_join_handle = std::thread::spawn(move || {
-            let res = pipewire_capturer(options, tx, &ready_sender, stream_id);
-            if res.is_err() {
-                ready_sender.send(false)?;
-            }
-            res
-        });
+        let loop_state = state.clone();
+        let capturer_join_handle = std::thread::Builder::new()
+            .name("scap-linux-pw".to_owned())
+            .spawn(move || {
+                let res = pipewire_capturer(options, raw_tx, &ready_sender, stream_id, loop_state);
+                if res.is_err() {
+                    ready_sender.send(false)?;
+                }
+                res
+            })
+            .map_err(|error| {
+                LinCapError::new(format!("could not spawn pipewire thread: {error}"))
+            })?;
 
-        if !ready_recv.recv().expect("Failed to receive") {
-            panic!("Failed to setup capturer");
+        let ready = ready_recv
+            .recv()
+            .map_err(|_| LinCapError::new("capturer thread died during setup".to_owned()))?;
+        if !ready {
+            // The setup thread has already sent its verdict and is returning;
+            // join both threads so a failed setup does not leave a detached
+            // PipeWire thread (and the portal stream it holds) behind.
+            let _ = capturer_join_handle.join();
+            let _ = worker_join_handle.join();
+            return Err(LinCapError::new(
+                "pipewire thread reported setup failure".to_owned(),
+            ));
         }
 
-        Self {
+        Ok(Self {
             capturer_join_handle: Some(capturer_join_handle),
+            worker_join_handle: Some(worker_join_handle),
+            state,
             _connection: connection,
-        }
+        })
     }
 
     pub fn start_capture(&self) {
-        CAPTURER_STATE.store(1, std::sync::atomic::Ordering::Relaxed);
+        // Handshake only: the loop thread is parked on a condvar, so this costs
+        // one wakeup instead of the old 10 ms poll while it waited for us.
+        self.state.start();
     }
 
     pub fn stop_capture(&mut self) {
-        CAPTURER_STATE.store(2, std::sync::atomic::Ordering::Relaxed);
+        // Wakes the loop thread immediately (`pw_main_loop_quit` on the
+        // published pointer). Harmless when the thread already exited on a
+        // stream error: `request_stop` only touches state, and `join` on a
+        // finished thread returns at once, so this cannot hang or panic.
+        self.state.request_stop();
         if let Some(handle) = self.capturer_join_handle.take() {
-            if let Err(e) = handle.join().expect("Failed to join capturer thread") {
-                eprintln!("Error occured capturing: {e}");
+            match handle.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => eprintln!("Error occured capturing: {e}"),
+                Err(_) => eprintln!("capturer thread panicked"),
             }
         }
-        CAPTURER_STATE.store(0, std::sync::atomic::Ordering::Relaxed);
-        STREAM_STATE_CHANGED_TO_ERROR.store(false, std::sync::atomic::Ordering::Relaxed);
+        // The loop thread held the only raw-buffer sender, and it is gone now
+        // (joined or panicked, in which case unwinding dropped it), so the
+        // worker's `recv()` fails and the join below cannot hang.
+        if self
+            .worker_join_handle
+            .take()
+            .is_some_and(|worker| worker.join().is_err())
+        {
+            eprintln!("conversion worker panicked");
+        }
     }
 }
 
-pub fn create_capturer(options: &Options, tx: mpsc::Sender<Frame>) -> LinuxCapturer {
-    LinuxCapturer::new(options, tx)
+impl Drop for LinuxCapturer {
+    /// Tear the threads down even when the caller never calls `stop_capture`:
+    /// the loop thread otherwise stays parked on the start condvar (holding the
+    /// portal stream open) for the rest of the process. Idempotent — after an
+    /// explicit `stop_capture` the handles are gone and `request_stop` is a
+    /// no-op.
+    fn drop(&mut self) {
+        self.stop_capture();
+    }
+}
+
+/// Which backend a capture request goes to.
+///
+/// The decision is driven by the target the caller named, because enumeration
+/// already recorded which stack can capture each one (see
+/// [`crate::targets::LinuxBackend`]). Only when no target is named do we fall
+/// back to sniffing the session: X11 when there is an X server and no Wayland
+/// compositor, otherwise the portal.
+fn backend_for(options: &Options) -> crate::targets::LinuxBackend {
+    use crate::targets::Target;
+
+    match options.target.as_ref() {
+        Some(Target::Window(window)) => window.backend,
+        Some(Target::Display(display)) => display.backend,
+        None => crate::targets::default_backend(),
+    }
+}
+
+/// Which sources the portal picker should list for this request.
+///
+/// Only reached on the portal path, where a target names no addressable window:
+/// `Target::Window(..)` is the caller saying "capture a window" and is answered by
+/// showing windows in the picker.
+fn portal_source_kind(options: &Options) -> SourceKind {
+    use crate::targets::Target;
+
+    match options.target.as_ref() {
+        Some(Target::Window(_)) => SourceKind::Windows,
+        Some(Target::Display(_)) => SourceKind::Monitors,
+        None => SourceKind::Either,
+    }
+}
+
+/// Resolve `Options::target` into what the X11 backend should grab.
+///
+/// A portal-backed target never reaches this function: [`backend_for`] sends it
+/// to the PipeWire path, where the portal picker decides what is captured.
+fn x11_target(options: &Options) -> x11::X11CaptureTarget {
+    use crate::targets::Target;
+
+    match options.target.as_ref() {
+        Some(Target::Window(window)) => x11::X11CaptureTarget::Window(window.raw_handle),
+        Some(Target::Display(display)) => x11::X11CaptureTarget::Monitor(display.raw_handle),
+        // No target means "the default display", like Windows and macOS: the
+        // primary monitor, not the whole multi-monitor root. A session whose
+        // primary monitor cannot be resolved falls back to the root window
+        // (`Monitor(0)`), which is still better than capturing nothing.
+        None => crate::targets::try_get_main_display()
+            .map(|display| x11::X11CaptureTarget::Monitor(display.raw_handle))
+            .unwrap_or(x11::X11CaptureTarget::Monitor(0)),
+    }
+}
+
+/// The Linux capture engine: one of the two stacks, chosen per request.
+pub enum LinuxEngine {
+    /// XDG desktop portal + PipeWire (Wayland, or X11 with no X server access).
+    Portal(LinuxCapturer),
+    /// Native X11/XCB window or monitor capture.
+    ///
+    /// Boxed: the X11 backend keeps the whole connection/geometry state inline
+    /// (~600 bytes) while the portal variant is ~128, and there is exactly one
+    /// of these per process — one allocation at build time is cheaper than every
+    /// `Engine` (and every move of it) carrying the largest variant's footprint.
+    X11(Box<x11::X11Capturer>),
+}
+
+impl LinuxEngine {
+    pub fn start_capture(&mut self) {
+        match self {
+            LinuxEngine::Portal(capturer) => capturer.start_capture(),
+            LinuxEngine::X11(capturer) => capturer.start_capture(),
+        }
+    }
+
+    pub fn stop_capture(&mut self) {
+        match self {
+            LinuxEngine::Portal(capturer) => capturer.stop_capture(),
+            LinuxEngine::X11(capturer) => capturer.stop_capture(),
+        }
+    }
+}
+
+/// Dispatch is decided once, from the target itself, so the two stacks can never
+/// disagree about which one should have captured a request.
+#[cfg(test)]
+mod dispatch_tests {
+    use super::{Options, backend_for};
+    use crate::targets::{Display, LinuxBackend, Target, Window};
+
+    fn with_target(target: Target) -> Options {
+        Options {
+            target: Some(target),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_target_carries_its_own_backend() {
+        let x11_window = Window {
+            id: 42,
+            title: "editor".to_owned(),
+            raw_handle: 42,
+            backend: LinuxBackend::X11,
+        };
+        assert_eq!(
+            backend_for(&with_target(Target::Window(x11_window))),
+            LinuxBackend::X11
+        );
+
+        let portal_display = Display {
+            id: 0,
+            title: String::new(),
+            raw_handle: 0,
+            backend: LinuxBackend::Portal,
+        };
+        assert_eq!(
+            backend_for(&with_target(Target::Display(portal_display))),
+            LinuxBackend::Portal
+        );
+    }
+
+    /// Window capture on Wayland goes through the picker: the placeholder must
+    /// never look like an addressable X11 window, or the engine would try to
+    /// grab window `0` from the X server.
+    #[test]
+    fn a_portal_window_request_never_routes_to_x11() {
+        let request = Window::portal_window();
+        assert_eq!(request.raw_handle, 0);
+        assert_eq!(
+            backend_for(&with_target(Target::Window(request))),
+            LinuxBackend::Portal
+        );
+    }
+}
+
+/// Builds the capture backend this request needs.
+///
+/// The portal path is blocking and may show the system picker; the X11 path
+/// connects to `$DISPLAY` and does not prompt. Both report every failure as an
+/// `Err` so `Capturer::build` can surface it.
+pub fn create_capturer(options: &Options, tx: FrameSender) -> Result<LinuxEngine, LinCapError> {
+    match backend_for(options) {
+        crate::targets::LinuxBackend::X11 => x11::create_capturer(options, tx, x11_target(options))
+            .map(|capturer| LinuxEngine::X11(Box::new(capturer))),
+        crate::targets::LinuxBackend::Portal => {
+            LinuxCapturer::new(options, tx).map(LinuxEngine::Portal)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raw(format: VideoFormat, width: u32, height: u32, data: Vec<u8>) -> RawFrame {
+        RawFrame {
+            data,
+            format,
+            width,
+            height,
+            display_time: SystemTime::UNIX_EPOCH,
+        }
+    }
+
+    #[test]
+    fn layout_lengths_matches_each_negotiated_layout() {
+        // 2x2 pixels: the four-byte layouts need 16 bytes, RGB needs 12, and
+        // every one of them must be advertised as a 16-byte BGRA frame.
+        for format in [
+            VideoFormat::BGRA,
+            VideoFormat::RGBx,
+            VideoFormat::BGRx,
+            VideoFormat::xBGR,
+        ] {
+            assert_eq!(layout_lengths(format, 2, 2), Some((16, 16)), "{format:?}");
+        }
+        assert_eq!(layout_lengths(VideoFormat::RGB, 2, 2), Some((12, 16)));
+    }
+
+    #[test]
+    fn layout_lengths_rejects_what_we_cannot_convert() {
+        // Unsupported layout, empty size and dimensions that do not fit the
+        // `i32` size fields are all frame drops, never allocations.
+        assert_eq!(layout_lengths(VideoFormat::NV12, 2, 2), None);
+        assert_eq!(layout_lengths(VideoFormat::BGRA, 0, 2), None);
+        assert_eq!(layout_lengths(VideoFormat::BGRA, 2, 0), None);
+        assert_eq!(layout_lengths(VideoFormat::BGRA, u32::MAX, 2), None);
+    }
+
+    #[test]
+    fn bgra_frames_need_no_conversion() {
+        let pixels = vec![1, 2, 3, 255, 4, 5, 6, 255];
+        // The compositor already speaks BGRA: the bytes must come out untouched.
+        assert_eq!(
+            convert_to_bgra(raw(VideoFormat::BGRA, 2, 1, pixels.clone())),
+            Some(pixels.clone())
+        );
+        // A BGRA buffer whose length disagrees with its dimensions is dropped
+        // instead of being forwarded with a corrupt stride.
+        assert_eq!(convert_to_bgra(raw(VideoFormat::BGRA, 2, 2, pixels)), None);
+    }
+
+    #[test]
+    fn each_padded_or_packed_layout_converts_to_opaque_bgra() {
+        // One pixel, r=1 g=2 b=3, in each layout the portal may negotiate.
+        let cases = [
+            (VideoFormat::RGBx, vec![1, 2, 3, 9]),
+            (VideoFormat::RGB, vec![1, 2, 3]),
+            (VideoFormat::xBGR, vec![9, 3, 2, 1]),
+            (VideoFormat::BGRx, vec![3, 2, 1, 9]),
+        ];
+        for (format, pixel) in cases {
+            assert_eq!(
+                convert_to_bgra(raw(format, 1, 1, pixel)),
+                Some(vec![3, 2, 1, 255]),
+                "{format:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_largest_side_an_i32_can_hold_is_accepted_and_one_past_it_is_not() {
+        let max = i32::MAX as u32;
+        assert!(layout_lengths(VideoFormat::BGRA, max, 1).is_some());
+        assert!(layout_lengths(VideoFormat::BGRA, 1, max).is_some());
+        assert_eq!(layout_lengths(VideoFormat::BGRA, max + 1, 1), None);
+        assert_eq!(layout_lengths(VideoFormat::BGRA, 1, max + 1), None);
+    }
+
+    /// Run `wait_for_start` on another thread and report whether it returned within a second.
+    fn wakes(state: &std::sync::Arc<State>, act: impl FnOnce(&State)) -> bool {
+        let waiter = std::sync::Arc::clone(state);
+        let (done, returned) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            waiter.wait_for_start();
+            let _ = done.send(());
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(
+            returned.try_recv().is_err(),
+            "the loop thread did not park before the wake"
+        );
+        act(state);
+        returned
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .is_ok()
+    }
+
+    #[test]
+    fn the_loop_runs_only_between_start_and_stop() {
+        let state = State::new();
+        assert!(!state.running(), "not before start");
+        state.start();
+        assert!(state.running());
+        state.request_stop();
+        assert!(!state.running(), "not after stop");
+        assert!(!state.stream_failed(), "a stop is not a stream error");
+
+        let stopped_first = State::new();
+        stopped_first.request_stop();
+        stopped_first.start();
+        assert!(!stopped_first.running(), "a stop before the start wins");
+    }
+
+    #[test]
+    fn a_parked_loop_thread_wakes_on_start_stop_or_teardown() {
+        assert!(wakes(&std::sync::Arc::new(State::new()), State::start));
+        assert!(wakes(
+            &std::sync::Arc::new(State::new()),
+            State::request_stop
+        ));
+        assert!(wakes(
+            &std::sync::Arc::new(State::new()),
+            State::withdraw_loop
+        ));
+        assert!(wakes(
+            &std::sync::Arc::new(State::new()),
+            State::signal_stream_error
+        ));
+    }
+
+    #[test]
+    fn a_stream_error_stops_the_loop_and_is_remembered() {
+        let state = State::new();
+        state.start();
+        state.signal_stream_error();
+        assert!(state.stream_failed());
+        assert!(!state.running());
+    }
+
+    #[test]
+    fn dropping_the_loop_guard_withdraws_the_loop_even_on_an_early_return() {
+        let state = State::new();
+        state.start();
+        state.publish_loop(0xdead_beef);
+        drop(LoopGuard(&state));
+        assert_eq!(state.lock().loop_ptr, None);
+        assert!(!state.running());
+    }
+
+    #[test]
+    fn withdrawing_the_loop_also_stops_it() {
+        let state = State::new();
+        state.start();
+        state.publish_loop(0xdead_beef);
+        assert_eq!(state.lock().loop_ptr, Some(0xdead_beef));
+        state.withdraw_loop();
+        assert_eq!(state.lock().loop_ptr, None);
+        assert!(!state.running());
+    }
 }
