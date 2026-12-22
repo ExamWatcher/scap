@@ -467,6 +467,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "waits on the Screen Recording prompt until somebody answers it"
+    )]
     fn display_targets_enumeration_never_panics() {
         let displays = crate::get_display_targets();
         let _ = displays.len();
