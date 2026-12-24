@@ -393,14 +393,52 @@ mod x86 {
         }
     }
 
+    /// Converts 32 RGB pixels (96 bytes) into 32 BGRA pixels (128 bytes) per
+    /// iteration using 3x 256-bit loads, `vperm2i128`, `vpermd`, and `vpshufb`,
+    /// with zero over-read. Falls through to 16 px and scalar tails.
     #[target_feature(enable = "avx2")]
     pub unsafe fn rgb_to_bgra_avx2(src: *const u8, dst: *mut u8, pixels: usize) {
         unsafe {
             let shuf = _mm256_broadcastsi128_si256(shuf_rgb3_128());
             let alpha = _mm256_set1_epi32(0xff00_0000u32 as i32);
+            let perm_lo = _mm256_setr_epi32(0, 1, 2, 0, 3, 4, 5, 0);
+            let perm_hi = _mm256_setr_epi32(2, 3, 4, 0, 5, 6, 7, 0);
             let mut i = 0;
-            let vec_end = pixels & !15;
-            while i < vec_end {
+            let unroll_end = pixels & !31;
+            while i < unroll_end {
+                let sp = src.add(i * 3);
+                let dp = dst.add(i * 4);
+                let v0 = _mm256_loadu_si256(sp.cast());
+                let v1 = _mm256_loadu_si256(sp.add(32).cast());
+                let v2 = _mm256_loadu_si256(sp.add(64).cast());
+
+                let m1 = _mm256_permute2x128_si256::<0x21>(v0, v1);
+                let m2 = _mm256_permute2x128_si256::<0x21>(v1, v2);
+
+                let g0 = _mm256_permutevar8x32_epi32(v0, perm_lo);
+                let g1 = _mm256_permutevar8x32_epi32(m1, perm_hi);
+                let g2 = _mm256_permutevar8x32_epi32(m2, perm_lo);
+                let g3 = _mm256_permutevar8x32_epi32(v2, perm_hi);
+
+                _mm256_storeu_si256(
+                    dp.cast(),
+                    _mm256_or_si256(_mm256_shuffle_epi8(g0, shuf), alpha),
+                );
+                _mm256_storeu_si256(
+                    dp.add(32).cast(),
+                    _mm256_or_si256(_mm256_shuffle_epi8(g1, shuf), alpha),
+                );
+                _mm256_storeu_si256(
+                    dp.add(64).cast(),
+                    _mm256_or_si256(_mm256_shuffle_epi8(g2, shuf), alpha),
+                );
+                _mm256_storeu_si256(
+                    dp.add(96).cast(),
+                    _mm256_or_si256(_mm256_shuffle_epi8(g3, shuf), alpha),
+                );
+                i += 32;
+            }
+            if i + 16 <= pixels {
                 let sp = src.add(i * 3);
                 let dp = dst.add(i * 4);
                 let v0 = _mm_loadu_si128(sp.cast());
@@ -434,7 +472,42 @@ mod x86 {
         unsafe {
             let shuf = _mm256_broadcastsi128_si256(shuf_rgb3_128());
             let alpha = _mm256_set1_epi32(0xff00_0000u32 as i32);
-            while pixels >= 16 {
+            let perm_lo = _mm256_setr_epi32(0, 1, 2, 0, 3, 4, 5, 0);
+            let perm_hi = _mm256_setr_epi32(2, 3, 4, 0, 5, 6, 7, 0);
+            while pixels >= 32 {
+                pixels -= 32;
+                let sp = buf.add(pixels * 3);
+                let dp = buf.add(pixels * 4);
+                let v0 = _mm256_loadu_si256(sp.cast());
+                let v1 = _mm256_loadu_si256(sp.add(32).cast());
+                let v2 = _mm256_loadu_si256(sp.add(64).cast());
+
+                let m1 = _mm256_permute2x128_si256::<0x21>(v0, v1);
+                let m2 = _mm256_permute2x128_si256::<0x21>(v1, v2);
+
+                let g0 = _mm256_permutevar8x32_epi32(v0, perm_lo);
+                let g1 = _mm256_permutevar8x32_epi32(m1, perm_hi);
+                let g2 = _mm256_permutevar8x32_epi32(m2, perm_lo);
+                let g3 = _mm256_permutevar8x32_epi32(v2, perm_hi);
+
+                _mm256_storeu_si256(
+                    dp.cast(),
+                    _mm256_or_si256(_mm256_shuffle_epi8(g0, shuf), alpha),
+                );
+                _mm256_storeu_si256(
+                    dp.add(32).cast(),
+                    _mm256_or_si256(_mm256_shuffle_epi8(g1, shuf), alpha),
+                );
+                _mm256_storeu_si256(
+                    dp.add(64).cast(),
+                    _mm256_or_si256(_mm256_shuffle_epi8(g2, shuf), alpha),
+                );
+                _mm256_storeu_si256(
+                    dp.add(96).cast(),
+                    _mm256_or_si256(_mm256_shuffle_epi8(g3, shuf), alpha),
+                );
+            }
+            if pixels >= 16 {
                 pixels -= 16;
                 let sp = buf.add(pixels * 3);
                 let dp = buf.add(pixels * 4);
@@ -541,6 +614,11 @@ mod x86 {
         }
     }
 
+    /// Packs 32x 4-byte pixels (128 bytes) into 3x 32-byte stores (96 bytes)
+    /// using `vpshufb`, `vpermd`, and `vpblendd`. Safe for both disjoint
+    /// buffers and `src == dst` because all four input vectors are loaded
+    /// before any output vector is written. Falls through to 16 px and scalar
+    /// tails.
     #[target_feature(enable = "avx2")]
     #[inline]
     unsafe fn pack_4to3_avx2_inner(
@@ -552,9 +630,35 @@ mod x86 {
     ) {
         unsafe {
             let shuf = _mm256_broadcastsi128_si256(shuf_128);
+            let perm_a = _mm256_setr_epi32(0, 1, 2, 4, 5, 6, 7, 7);
+            let perm_b = _mm256_setr_epi32(2, 4, 5, 6, 7, 7, 0, 1);
+            let perm_c = _mm256_setr_epi32(5, 6, 7, 7, 0, 1, 2, 4);
+            let perm_d = _mm256_setr_epi32(7, 7, 0, 1, 2, 4, 5, 6);
             let mut i = 0;
-            let vec_end = pixels & !15;
-            while i < vec_end {
+            let unroll_end = pixels & !31;
+            while i < unroll_end {
+                let sp = src.add(i * 4);
+                let dp = dst.add(i * 3);
+                let a = _mm256_shuffle_epi8(_mm256_loadu_si256(sp.cast()), shuf);
+                let b = _mm256_shuffle_epi8(_mm256_loadu_si256(sp.add(32).cast()), shuf);
+                let c = _mm256_shuffle_epi8(_mm256_loadu_si256(sp.add(64).cast()), shuf);
+                let d = _mm256_shuffle_epi8(_mm256_loadu_si256(sp.add(96).cast()), shuf);
+
+                let ap = _mm256_permutevar8x32_epi32(a, perm_a);
+                let bp = _mm256_permutevar8x32_epi32(b, perm_b);
+                let cp = _mm256_permutevar8x32_epi32(c, perm_c);
+                let dp_v = _mm256_permutevar8x32_epi32(d, perm_d);
+
+                let out0 = _mm256_blend_epi32::<0b1100_0000>(ap, bp);
+                let out1 = _mm256_blend_epi32::<0b1111_0000>(bp, cp);
+                let out2 = _mm256_blend_epi32::<0b1111_1100>(cp, dp_v);
+
+                _mm256_storeu_si256(dp.cast(), out0);
+                _mm256_storeu_si256(dp.add(32).cast(), out1);
+                _mm256_storeu_si256(dp.add(64).cast(), out2);
+                i += 32;
+            }
+            if i + 16 <= pixels {
                 let sp = src.add(i * 4);
                 let dp = dst.add(i * 3);
                 let lo = _mm256_shuffle_epi8(_mm256_loadu_si256(sp.cast()), shuf);
@@ -654,8 +758,17 @@ mod neon {
         unsafe {
             let alpha = vdupq_n_u8(255);
             let mut i = 0;
-            let vec_end = pixels & !15;
-            while i < vec_end {
+            let unroll_end = pixels & !31;
+            while i < unroll_end {
+                let sp = src.add(i * 4);
+                let dp = dst.add(i * 4);
+                let px0 = vld4q_u8(sp);
+                let px1 = vld4q_u8(sp.add(64));
+                vst4q_u8(dp, uint8x16x4_t(px0.1, px0.2, px0.3, alpha));
+                vst4q_u8(dp.add(64), uint8x16x4_t(px1.1, px1.2, px1.3, alpha));
+                i += 32;
+            }
+            if i + 16 <= pixels {
                 let px = vld4q_u8(src.add(i * 4));
                 vst4q_u8(dst.add(i * 4), uint8x16x4_t(px.1, px.2, px.3, alpha));
                 i += 16;
@@ -674,8 +787,17 @@ mod neon {
         unsafe {
             let alpha = vdupq_n_u8(255);
             let mut i = 0;
-            let vec_end = pixels & !15;
-            while i < vec_end {
+            let unroll_end = pixels & !31;
+            while i < unroll_end {
+                let sp = src.add(i * 4);
+                let dp = dst.add(i * 4);
+                let px0 = vld4q_u8(sp);
+                let px1 = vld4q_u8(sp.add(64));
+                vst4q_u8(dp, uint8x16x4_t(px0.2, px0.1, px0.0, alpha));
+                vst4q_u8(dp.add(64), uint8x16x4_t(px1.2, px1.1, px1.0, alpha));
+                i += 32;
+            }
+            if i + 16 <= pixels {
                 let px = vld4q_u8(src.add(i * 4));
                 vst4q_u8(dst.add(i * 4), uint8x16x4_t(px.2, px.1, px.0, alpha));
                 i += 16;
@@ -694,8 +816,17 @@ mod neon {
         unsafe {
             let alpha = vdupq_n_u8(255);
             let mut i = 0;
-            let vec_end = pixels & !15;
-            while i < vec_end {
+            let unroll_end = pixels & !31;
+            while i < unroll_end {
+                let sp = src.add(i * 3);
+                let dp = dst.add(i * 4);
+                let px0 = vld3q_u8(sp);
+                let px1 = vld3q_u8(sp.add(48));
+                vst4q_u8(dp, uint8x16x4_t(px0.2, px0.1, px0.0, alpha));
+                vst4q_u8(dp.add(64), uint8x16x4_t(px1.2, px1.1, px1.0, alpha));
+                i += 32;
+            }
+            if i + 16 <= pixels {
                 let px = vld3q_u8(src.add(i * 3));
                 vst4q_u8(dst.add(i * 4), uint8x16x4_t(px.2, px.1, px.0, alpha));
                 i += 16;
@@ -712,7 +843,16 @@ mod neon {
     pub unsafe fn rgb_to_bgra_backward_neon(buf: *mut u8, mut pixels: usize) {
         unsafe {
             let alpha = vdupq_n_u8(255);
-            while pixels >= 16 {
+            while pixels >= 32 {
+                pixels -= 32;
+                let sp = buf.add(pixels * 3);
+                let dp = buf.add(pixels * 4);
+                let px0 = vld3q_u8(sp);
+                let px1 = vld3q_u8(sp.add(48));
+                vst4q_u8(dp, uint8x16x4_t(px0.2, px0.1, px0.0, alpha));
+                vst4q_u8(dp.add(64), uint8x16x4_t(px1.2, px1.1, px1.0, alpha));
+            }
+            if pixels >= 16 {
                 pixels -= 16;
                 let px = vld3q_u8(buf.add(pixels * 3));
                 vst4q_u8(buf.add(pixels * 4), uint8x16x4_t(px.2, px.1, px.0, alpha));
@@ -724,8 +864,17 @@ mod neon {
     pub unsafe fn drop_alpha_neon(src: *const u8, dst: *mut u8, pixels: usize) {
         unsafe {
             let mut i = 0;
-            let vec_end = pixels & !15;
-            while i < vec_end {
+            let unroll_end = pixels & !31;
+            while i < unroll_end {
+                let sp = src.add(i * 4);
+                let dp = dst.add(i * 3);
+                let px0 = vld4q_u8(sp);
+                let px1 = vld4q_u8(sp.add(64));
+                vst3q_u8(dp, uint8x16x3_t(px0.0, px0.1, px0.2));
+                vst3q_u8(dp.add(48), uint8x16x3_t(px1.0, px1.1, px1.2));
+                i += 32;
+            }
+            if i + 16 <= pixels {
                 let px = vld4q_u8(src.add(i * 4));
                 vst3q_u8(dst.add(i * 3), uint8x16x3_t(px.0, px.1, px.2));
                 i += 16;
@@ -737,8 +886,17 @@ mod neon {
     pub unsafe fn bgra_to_rgb_neon(src: *const u8, dst: *mut u8, pixels: usize) {
         unsafe {
             let mut i = 0;
-            let vec_end = pixels & !15;
-            while i < vec_end {
+            let unroll_end = pixels & !31;
+            while i < unroll_end {
+                let sp = src.add(i * 4);
+                let dp = dst.add(i * 3);
+                let px0 = vld4q_u8(sp);
+                let px1 = vld4q_u8(sp.add(64));
+                vst3q_u8(dp, uint8x16x3_t(px0.2, px0.1, px0.0));
+                vst3q_u8(dp.add(48), uint8x16x3_t(px1.2, px1.1, px1.0));
+                i += 32;
+            }
+            if i + 16 <= pixels {
                 let px = vld4q_u8(src.add(i * 4));
                 vst3q_u8(dst.add(i * 3), uint8x16x3_t(px.2, px.1, px.0));
                 i += 16;
@@ -1067,10 +1225,10 @@ mod tests {
 
     #[cfg(target_arch = "x86_64")]
     #[test]
-    fn x86_backends_match_reference_for_0_to_129_pixels() {
+    fn x86_backends_match_reference_for_0_to_260_pixels() {
         let has_ssse3 = std::arch::is_x86_feature_detected!("ssse3");
         let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
-        for pixels in 0..=129 {
+        for pixels in 0..=260 {
             let src4 = pattern(pixels * 4, 71);
             let src3 = pattern(pixels * 3, 29);
             let exp_bgrx = ref_bgrx_to_bgra(&src4);
@@ -1123,6 +1281,69 @@ mod tests {
                 assert_eq!(out3, exp_bgr, "avx2 drop_alpha pixels={pixels}");
                 unsafe { x86::bgra_to_rgb_avx2(src4.as_ptr(), out3.as_mut_ptr(), pixels) };
                 assert_eq!(out3, exp_rgb3, "avx2 bgra_to_rgb pixels={pixels}");
+
+                // In-place checks for AVX2 32-px packing kernels.
+                let mut ip = src4.clone();
+                unsafe { x86::drop_alpha_avx2(ip.as_ptr(), ip.as_mut_ptr(), pixels) };
+                assert_eq!(
+                    &ip[..pixels * 3],
+                    exp_bgr,
+                    "avx2 drop_alpha in-place pixels={pixels}"
+                );
+                let mut ip = src4.clone();
+                unsafe { x86::bgra_to_rgb_avx2(ip.as_ptr(), ip.as_mut_ptr(), pixels) };
+                assert_eq!(
+                    &ip[..pixels * 3],
+                    exp_rgb3,
+                    "avx2 bgra_to_rgb in-place pixels={pixels}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unaligned_offsets_match_reference() {
+        for pixels in [0usize, 1, 15, 16, 17, 31, 32, 33, 48, 63, 64, 65, 97] {
+            let src4 = pattern(pixels * 4, 43);
+            let src3 = pattern(pixels * 3, 61);
+            let exp_bgrx = ref_bgrx_to_bgra(&src4);
+            let exp_xbgr = ref_xbgr_to_bgra(&src4);
+            let exp_rgbx = ref_rgbx_to_bgra(&src4);
+            let exp_rgb = ref_rgb_to_bgra(&src3);
+            let exp_bgr = ref_drop_alpha(&src4);
+            let exp_rgb3 = ref_bgra_to_rgb(&src4);
+
+            for off in [1usize, 3, 7, 13, 16, 19, 31] {
+                let mut s4_buf = vec![0xee; pixels * 4 + 64];
+                let mut s3_buf = vec![0xee; pixels * 3 + 64];
+                let mut d4_buf = vec![0x77; pixels * 4 + 64];
+                let mut d3_buf = vec![0x77; pixels * 3 + 64];
+                s4_buf[off..off + src4.len()].copy_from_slice(&src4);
+                s3_buf[off..off + src3.len()].copy_from_slice(&src3);
+
+                let s4 = &s4_buf[off..off + src4.len()];
+                let s3 = &s3_buf[off..off + src3.len()];
+                let d4 = &mut d4_buf[off..off + src4.len()];
+                let d3 = &mut d3_buf[off..off + pixels * 3];
+
+                unsafe { bgrx_to_bgra(s4.as_ptr(), d4.as_mut_ptr(), pixels) };
+                assert_eq!(d4, exp_bgrx, "unaligned bgrx p={pixels} off={off}");
+                unsafe { xbgr_to_bgra(s4.as_ptr(), d4.as_mut_ptr(), pixels) };
+                assert_eq!(d4, exp_xbgr, "unaligned xbgr p={pixels} off={off}");
+                unsafe { rgbx_to_bgra(s4.as_ptr(), d4.as_mut_ptr(), pixels) };
+                assert_eq!(d4, exp_rgbx, "unaligned rgbx p={pixels} off={off}");
+                unsafe { rgb_to_bgra(s3.as_ptr(), d4.as_mut_ptr(), pixels) };
+                assert_eq!(d4, exp_rgb, "unaligned rgb->bgra p={pixels} off={off}");
+                unsafe { drop_alpha(s4.as_ptr(), d3.as_mut_ptr(), pixels) };
+                assert_eq!(d3, exp_bgr, "unaligned drop_alpha p={pixels} off={off}");
+                unsafe { bgra_to_rgb(s4.as_ptr(), d3.as_mut_ptr(), pixels) };
+                assert_eq!(d3, exp_rgb3, "unaligned bgra_to_rgb p={pixels} off={off}");
+
+                let mut bw_buf = vec![0x77; pixels * 4 + 64];
+                bw_buf[off..off + src3.len()].copy_from_slice(&src3);
+                let bw = &mut bw_buf[off..off + pixels * 4];
+                unsafe { rgb_to_bgra_backward(bw.as_mut_ptr(), pixels) };
+                assert_eq!(bw, exp_rgb, "unaligned rgb->bgra bw p={pixels} off={off}");
             }
         }
     }
