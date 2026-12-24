@@ -2,7 +2,7 @@ use std::{
     mem::size_of,
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, Receiver, SyncSender, sync_channel},
     },
     thread::JoinHandle,
@@ -43,10 +43,14 @@ mod portal;
 mod x11;
 
 /// Depth of the raw-frame hand-off between the PipeWire loop thread and the
-/// conversion worker. Two is enough to keep one frame in flight while another
-/// drains, and it bounds the memory a lagging worker can pin (a 4K BGRA frame
-/// is ~33 MB, so this is deliberately small).
-const RAW_QUEUE_CAP: usize = 2;
+/// conversion worker. One slot keeps a frame queued while the worker converts
+/// the previous one, cutting peak pinned raw-frame memory in half (saves ~8.3 MB
+/// at 1080p and ~33 MB at 4K) when a consumer lags.
+const RAW_QUEUE_CAP: usize = 1;
+
+/// Capacity of the recycled buffer pool returned from `conversion_worker` to
+/// the PipeWire loop thread (1 in-flight + 1 queued).
+const RECYCLE_POOL_CAP: usize = RAW_QUEUE_CAP + 1;
 
 /// Per-capturer shared state.
 ///
@@ -246,8 +250,12 @@ fn offered_video_formats() -> pw::spa::pod::Value {
 struct ListenerUserData {
     /// Hand-off to the conversion worker; bounded, never blocked on.
     pub raw_tx: SyncSender<RawFrame>,
-    /// Recycled 3bpp RGB raw buffers returned from `conversion_worker`.
+    /// Recycled raw/dropped frame buffers returned from `conversion_worker`.
     pub recycle_rx: Receiver<Vec<u8>>,
+    /// Single spare buffer kept on the loop thread if `raw_tx` ever reports `Full`.
+    pub spare_buf: Option<Vec<u8>>,
+    /// Number of raw frames currently queued in `raw_tx` (single producer, single consumer).
+    pub pending_raw: Arc<AtomicUsize>,
     pub format: spa::param::video::VideoInfoRaw,
     pub state: Arc<State>,
 }
@@ -324,16 +332,37 @@ struct RawFrame {
     display_time: SystemTime,
 }
 
+/// Take a reusable buffer matching `source_len` from `spare` or `recycle_rx`,
+/// shrinking excessively oversized buffers so a resolution drop does not pin
+/// stale high-resolution memory.
+#[inline]
+fn take_recycled_buf(
+    source_len: usize,
+    recycle_rx: Option<&Receiver<Vec<u8>>>,
+    spare: Option<&mut Option<Vec<u8>>>,
+) -> Option<Vec<u8>> {
+    let mut buf = spare
+        .and_then(Option::take)
+        .or_else(|| recycle_rx.and_then(|rx| rx.try_recv().ok()))?;
+    buf.clear();
+    if buf.capacity() > source_len.saturating_mul(2) {
+        buf.shrink_to(source_len);
+    }
+    Some(buf)
+}
+
 /// Convert one copied raw frame to BGRA.
 ///
 /// For 4bpp formats (`BGRA`, `RGBx`, `BGRx`, `xBGR`), conversion runs in-place
 /// inside `raw.data` with zero extra allocation. For 3bpp `RGB`, forward SIMD
-/// fills a new `Vec` and the source buffer is optionally returned to
-/// `recycle_tx` so the PipeWire loop thread avoids repeated 6+ MB allocations.
+/// fills `spare_out` (if present and large enough) or a new `Vec`, and the
+/// source buffer is optionally returned to `recycle_tx` so the PipeWire loop
+/// thread avoids repeated 6+ MB allocations.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 fn convert_to_bgra_with_pool(
     raw: RawFrame,
     recycle_tx: Option<&SyncSender<Vec<u8>>>,
+    spare_out: Option<&mut Option<Vec<u8>>>,
 ) -> Option<Vec<u8>> {
     let (_, out_len) = layout_lengths(raw.format, raw.width, raw.height)?;
     let RawFrame {
@@ -350,7 +379,17 @@ fn convert_to_bgra_with_pool(
             data
         }
         VideoFormat::RGB => {
-            let mut out = Vec::with_capacity(out_len);
+            let mut out = match spare_out.and_then(Option::take) {
+                Some(mut buf) => {
+                    buf.clear();
+                    if buf.capacity() > out_len.saturating_mul(2) {
+                        buf.shrink_to(out_len);
+                    }
+                    buf.reserve(out_len);
+                    buf
+                }
+                None => Vec::with_capacity(out_len),
+            };
             crate::frame::rgb_to_bgra_into(&data, &mut out);
             if let Some(tx) = recycle_tx {
                 let _ = tx.try_send(data);
@@ -377,7 +416,7 @@ fn convert_to_bgra_with_pool(
 
 #[cfg(test)]
 fn convert_to_bgra(raw: RawFrame) -> Option<Vec<u8>> {
-    convert_to_bgra_with_pool(raw, None)
+    convert_to_bgra_with_pool(raw, None, None)
 }
 
 /// The conversion worker: owns all the per-pixel work and the frame send.
@@ -386,10 +425,19 @@ fn convert_to_bgra(raw: RawFrame) -> Option<Vec<u8>> {
 /// loop and starve it of buffers ("Out of buffers"). Retires when `recv()`
 /// returns `Err`, i.e. once the loop thread (the only raw sender) is gone.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
-fn conversion_worker(rx: Receiver<RawFrame>, recycle_tx: SyncSender<Vec<u8>>, tx: FrameSender) {
+fn conversion_worker(
+    rx: Receiver<RawFrame>,
+    recycle_tx: SyncSender<Vec<u8>>,
+    pending_raw: Arc<AtomicUsize>,
+    tx: FrameSender,
+) {
+    let mut spare_out: Option<Vec<u8>> = None;
     while let Ok(raw) = rx.recv() {
-        let (width, height, display_time) = (raw.width, raw.height, raw.display_time);
-        let Some(data) = convert_to_bgra_with_pool(raw, Some(&recycle_tx)) else {
+        pending_raw.fetch_sub(1, Ordering::Release);
+        let (width, height, format, display_time) =
+            (raw.width, raw.height, raw.format, raw.display_time);
+        let Some(data) = convert_to_bgra_with_pool(raw, Some(&recycle_tx), Some(&mut spare_out))
+        else {
             eprintln!("frame format/size mismatch; dropping frame");
             continue;
         };
@@ -401,11 +449,18 @@ fn conversion_worker(rx: Receiver<RawFrame>, recycle_tx: SyncSender<Vec<u8>>, tx
         }));
         // Bounded queue: `try_send` + drop-on-full so a slow consumer can never
         // OOM. PipeWire's `VideoMaxFramerate` is advisory and the compositor may
-        // ignore it, so this drop is the real guard. `Full` is silent (expected
-        // when behind); `Disconnected` means nobody is listening any more, so we
-        // stop instead of converting frames for a dead receiver.
+        // ignore it, so this drop is the real guard. Recycle dropped frame
+        // buffers immediately so a lagging consumer incurs zero steady-state
+        // allocations or page faults across every pixel format.
         match tx.try_send(frame) {
             Ok(()) => {}
+            Err(mpsc::TrySendError::Full(Frame::Video(VideoFrame::BGRA(dropped)))) => {
+                if format == VideoFormat::RGB {
+                    spare_out = Some(dropped.data);
+                } else {
+                    let _ = recycle_tx.try_send(dropped.data);
+                }
+            }
             Err(mpsc::TrySendError::Full(_)) => {}
             Err(mpsc::TrySendError::Disconnected(_)) => {
                 eprintln!("frame receiver disconnected");
@@ -427,6 +482,7 @@ unsafe fn copy_frame(
     buffer: *mut spa_buffer,
     info: &spa::param::video::VideoInfoRaw,
     recycle_rx: Option<&Receiver<Vec<u8>>>,
+    spare_buf: Option<&mut Option<Vec<u8>>>,
 ) -> Option<RawFrame> {
     if buffer.is_null() || unsafe { (*buffer).n_datas } < 1 {
         return None;
@@ -461,17 +517,12 @@ unsafe fn copy_frame(
     }
 
     let src = unsafe { std::slice::from_raw_parts(data_ptr, source_len) };
-    let data = if format == VideoFormat::RGB {
-        match recycle_rx.and_then(|rx| rx.try_recv().ok()) {
-            Some(mut buf) => {
-                buf.clear();
-                buf.extend_from_slice(src);
-                buf
-            }
-            None => src.to_vec(),
+    let data = match take_recycled_buf(source_len, recycle_rx, spare_buf) {
+        Some(mut buf) => {
+            buf.extend_from_slice(src);
+            buf
         }
-    } else {
-        src.to_vec()
+        None => src.to_vec(),
     };
     Some(RawFrame {
         data,
@@ -492,28 +543,39 @@ fn process_callback(stream: &Stream, user_data: &mut ListenerUserData) {
         return;
     }
 
-    // The only work on this thread: one copy of the raw bytes, because
-    // the mapping dies at `queue_raw_buffer` below while the worker needs
-    // owned memory. Everything else — colour conversion, `Frame`
-    // construction, the downstream send — happens on the worker.
-    //
-    // SAFETY: `buffer` is the live buffer just dequeued, and it is only handed
-    // back to the stream after the copy.
-    if let Some(raw) = unsafe {
-        copy_frame(
-            (*buffer).buffer,
-            &user_data.format,
-            Some(&user_data.recycle_rx),
-        )
-    } {
-        // Same contract as the frame queue: bounded, drop-on-full, never
-        // block. Blocking here would stall the PipeWire loop, exactly the
-        // failure mode this split removes.
-        match user_data.raw_tx.try_send(raw) {
-            Ok(()) => {}
-            Err(mpsc::TrySendError::Full(_)) => {}
-            Err(mpsc::TrySendError::Disconnected(_)) => {
-                eprintln!("conversion worker is gone; dropping frame");
+    // Backpressure fast path: when the raw hand-off queue is already full,
+    // return the SPA buffer immediately without allocating or copying a full
+    // frame only to drop it on `try_send`.
+    if user_data.pending_raw.load(Ordering::Acquire) < RAW_QUEUE_CAP {
+        // The only work on this thread: one copy of the raw bytes, because
+        // the mapping dies at `queue_raw_buffer` below while the worker needs
+        // owned memory. Everything else — colour conversion, `Frame`
+        // construction, the downstream send — happens on the worker.
+        //
+        // SAFETY: `buffer` is the live buffer just dequeued, and it is only handed
+        // back to the stream after the copy.
+        if let Some(raw) = unsafe {
+            copy_frame(
+                (*buffer).buffer,
+                &user_data.format,
+                Some(&user_data.recycle_rx),
+                Some(&mut user_data.spare_buf),
+            )
+        } {
+            // Increment before `try_send` so the worker can never decrement
+            // before we increment (single producer, single consumer).
+            user_data.pending_raw.fetch_add(1, Ordering::Release);
+            match user_data.raw_tx.try_send(raw) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(dropped)) => {
+                    user_data.pending_raw.fetch_sub(1, Ordering::Release);
+                    user_data.spare_buf = Some(dropped.data);
+                }
+                Err(mpsc::TrySendError::Disconnected(dropped)) => {
+                    user_data.pending_raw.fetch_sub(1, Ordering::Release);
+                    user_data.spare_buf = Some(dropped.data);
+                    eprintln!("conversion worker is gone; dropping frame");
+                }
             }
         }
     }
@@ -526,6 +588,7 @@ fn pipewire_capturer(
     options: Options,
     raw_tx: SyncSender<RawFrame>,
     recycle_rx: Receiver<Vec<u8>>,
+    pending_raw: Arc<AtomicUsize>,
     ready_sender: &SyncSender<bool>,
     stream_id: u32,
     state: Arc<State>,
@@ -537,6 +600,8 @@ fn pipewire_capturer(
     let user_data = ListenerUserData {
         raw_tx,
         recycle_rx,
+        spare_buf: None,
+        pending_raw,
         format: Default::default(),
         state: state.clone(),
     };
@@ -718,10 +783,12 @@ impl LinuxCapturer {
         // reachable from `stop_capture`; state (engine) lives in this struct, so
         // start/stop cycles no longer share process-wide flags.
         let (raw_tx, raw_rx) = sync_channel(RAW_QUEUE_CAP);
-        let (recycle_tx, recycle_rx) = sync_channel(RAW_QUEUE_CAP + 2);
+        let (recycle_tx, recycle_rx) = sync_channel(RECYCLE_POOL_CAP);
+        let pending_raw = Arc::new(AtomicUsize::new(0));
+        let worker_pending = Arc::clone(&pending_raw);
         let worker_join_handle = std::thread::Builder::new()
             .name("scap-linux-bgra".to_owned())
-            .spawn(move || conversion_worker(raw_rx, recycle_tx, tx))
+            .spawn(move || conversion_worker(raw_rx, recycle_tx, worker_pending, tx))
             .map_err(|error| {
                 LinCapError::new(format!("could not spawn conversion worker: {error}"))
             })?;
@@ -737,6 +804,7 @@ impl LinuxCapturer {
                     options,
                     raw_tx,
                     recycle_rx,
+                    pending_raw,
                     &ready_sender,
                     stream_id,
                     loop_state,
@@ -1131,6 +1199,8 @@ mod tests {
         ListenerUserData {
             raw_tx,
             recycle_rx,
+            spare_buf: None,
+            pending_raw: Arc::new(AtomicUsize::new(0)),
             format: Default::default(),
             state: Arc::new(State::new()),
         }
@@ -1267,7 +1337,7 @@ mod tests {
             let mut buffer: spa_buffer = std::mem::zeroed();
             buffer.n_datas = n_datas;
             buffer.datas = &mut plane;
-            copy_frame(&mut buffer, &info, None)
+            copy_frame(&mut buffer, &info, None, None)
         }
     }
 
@@ -1284,7 +1354,7 @@ mod tests {
     #[test]
     fn a_buffer_that_holds_no_usable_frame_is_dropped() {
         let bgra = video_info(VideoFormat::BGRA, 2, 2);
-        assert!(unsafe { copy_frame(std::ptr::null_mut(), &bgra, None) }.is_none());
+        assert!(unsafe { copy_frame(std::ptr::null_mut(), &bgra, None, None) }.is_none());
         assert!(copy_from(&mut [0; 16], 0, bgra).is_none(), "no planes");
         assert!(copy_from(&mut [0; 15], 1, bgra).is_none(), "too short");
         assert!(copy_from(&mut [0; 24], 1, bgra).is_none(), "padded rows");
@@ -1296,9 +1366,13 @@ mod tests {
     fn rgb_raw_buffer_is_recycled_across_frames() {
         let (recycle_tx, recycle_rx) = sync_channel(1);
         let src = vec![10u8, 20, 30, 40, 50, 60];
-        let out =
-            convert_to_bgra_with_pool(raw(VideoFormat::RGB, 2, 1, src.clone()), Some(&recycle_tx))
-                .expect("RGB converts to BGRA");
+        let mut spare_out = None;
+        let out = convert_to_bgra_with_pool(
+            raw(VideoFormat::RGB, 2, 1, src.clone()),
+            Some(&recycle_tx),
+            Some(&mut spare_out),
+        )
+        .expect("RGB converts to BGRA");
         assert_eq!(out, vec![30, 20, 10, 255, 60, 50, 40, 255]);
         let recycled = recycle_rx.try_recv().expect("RGB raw buffer recycled");
         assert_eq!(recycled.capacity(), src.len());
@@ -1317,10 +1391,92 @@ mod tests {
                 &mut buffer,
                 &video_info(VideoFormat::RGB, 2, 1),
                 Some(&recycle_rx),
+                None,
             )
         }
         .expect("recycled buffer reused");
         assert_eq!(frame.data, next);
         assert_eq!(frame.data.as_ptr(), ptr_before);
+
+        // Returning the output buffer via `spare_out` reuses the exact allocation.
+        let out_ptr = out.as_ptr();
+        spare_out = Some(out);
+        let out2 = convert_to_bgra_with_pool(
+            raw(VideoFormat::RGB, 2, 1, vec![7, 8, 9, 10, 11, 12]),
+            Some(&recycle_tx),
+            Some(&mut spare_out),
+        )
+        .expect("RGB converts using spare_out");
+        assert_eq!(out2, vec![9, 8, 7, 255, 12, 11, 10, 255]);
+        assert_eq!(out2.as_ptr(), out_ptr);
+        assert!(spare_out.is_none());
+    }
+
+    #[test]
+    fn oversized_recycled_buffer_is_shrunk_on_resolution_drop() {
+        let mut spare = Some(Vec::with_capacity(4096));
+        let buf = take_recycled_buf(64, None, Some(&mut spare)).expect("takes spare");
+        assert!(buf.is_empty());
+        assert!(
+            buf.capacity() < 4096,
+            "oversized buffer should shrink (cap={})",
+            buf.capacity()
+        );
+        assert!(buf.capacity() >= 64);
+
+        let mut spare_out = Some(Vec::with_capacity(4096));
+        let out = convert_to_bgra_with_pool(
+            raw(VideoFormat::RGB, 2, 1, vec![1, 2, 3, 4, 5, 6]),
+            None,
+            Some(&mut spare_out),
+        )
+        .expect("converts");
+        assert_eq!(out.len(), 8);
+        assert!(
+            out.capacity() < 4096,
+            "oversized RGB spare_out should shrink (cap={})",
+            out.capacity()
+        );
+    }
+
+    fn test_frame_channel() -> (FrameSender, crate::capturer::FrameReceiver) {
+        #[cfg(not(feature = "hotpath"))]
+        {
+            sync_channel(1)
+        }
+        #[cfg(feature = "hotpath")]
+        {
+            hotpath::channel!(
+                sync_channel::<crate::capturer::engine::ChannelItem>(1),
+                capacity = 1,
+                label = "linux test"
+            )
+        }
+    }
+
+    #[test]
+    fn worker_recycles_dropped_4bpp_buffers_and_decrements_pending() {
+        let (raw_tx, raw_rx) = sync_channel(2);
+        let (recycle_tx, recycle_rx) = sync_channel(RECYCLE_POOL_CAP);
+        let (frame_tx, _frame_rx) = test_frame_channel();
+        let pending = Arc::new(AtomicUsize::new(2));
+
+        let data1 = vec![10u8, 20, 30, 0, 40, 50, 60, 0];
+        let data2 = vec![1u8, 2, 3, 0, 4, 5, 6, 0];
+        let dropped_ptr = data2.as_ptr();
+        raw_tx
+            .send(raw(VideoFormat::BGRx, 2, 1, data1))
+            .expect("send 1");
+        raw_tx
+            .send(raw(VideoFormat::BGRx, 2, 1, data2))
+            .expect("send 2");
+        drop(raw_tx);
+
+        conversion_worker(raw_rx, recycle_tx, Arc::clone(&pending), frame_tx);
+        assert_eq!(pending.load(Ordering::Acquire), 0);
+        let recycled = recycle_rx
+            .try_recv()
+            .expect("dropped 4bpp frame should be recycled");
+        assert_eq!(recycled.as_ptr(), dropped_ptr);
     }
 }

@@ -39,6 +39,24 @@ struct Capturer {
     /// Set to `true` when Windows invokes `on_closed` so consumers stop waiting
     /// instead of deadlocking forever.
     pub error_flag: Arc<AtomicBool>,
+    /// Reusable frame buffer recycled when `tx.try_send` drops a frame on `Full`.
+    pub spare_buf: Option<Vec<u8>>,
+}
+
+impl Capturer {
+    fn take_spare_buf(&mut self, needed: usize) -> Vec<u8> {
+        match self.spare_buf.take() {
+            Some(mut buf) => {
+                buf.clear();
+                if buf.capacity() > needed.saturating_mul(2) {
+                    buf.shrink_to(needed);
+                }
+                buf.reserve(needed);
+                buf
+            }
+            None => Vec::with_capacity(needed),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -68,6 +86,7 @@ impl GraphicsCaptureApiHandler for Capturer {
             min_interval: context.flags.min_interval,
             last_sent: None,
             error_flag: context.flags.error_flag,
+            spare_buf: None,
         })
     }
 
@@ -114,16 +133,16 @@ impl GraphicsCaptureApiHandler for Capturer {
 
                 let out_w = end_x - start_x;
                 let out_h = end_y - start_y;
+                let needed = (out_w as usize) * (out_h as usize) * 4;
+                let mut buf = self.take_spare_buf(needed);
                 let data = if cropped_buffer.has_padding() {
-                    let mut nopadding_buf =
-                        Vec::with_capacity((out_w as usize) * (out_h as usize) * 4);
-                    let _ = cropped_buffer.as_nopadding_buffer(&mut nopadding_buf);
-                    nopadding_buf
+                    let _ = cropped_buffer.as_nopadding_buffer(&mut buf);
+                    buf
                 } else {
-                    let mut nopadding_buf = Vec::new();
-                    cropped_buffer
-                        .as_nopadding_buffer(&mut nopadding_buf)
-                        .to_vec()
+                    let mut scratch = Vec::new();
+                    let bytes = cropped_buffer.as_nopadding_buffer(&mut scratch);
+                    buf.extend_from_slice(bytes);
+                    buf
                 };
                 (out_w as i32, out_h as i32, data)
             }
@@ -139,16 +158,16 @@ impl GraphicsCaptureApiHandler for Capturer {
                     }
                 };
 
+                let needed = (live_width as usize) * (live_height as usize) * 4;
+                let mut buf = self.take_spare_buf(needed);
                 let data = if frame_buffer.has_padding() {
-                    let mut nopadding_buf =
-                        Vec::with_capacity((live_width as usize) * (live_height as usize) * 4);
-                    let _ = frame_buffer.as_nopadding_buffer(&mut nopadding_buf);
-                    nopadding_buf
+                    let _ = frame_buffer.as_nopadding_buffer(&mut buf);
+                    buf
                 } else {
-                    let mut nopadding_buf = Vec::new();
-                    frame_buffer
-                        .as_nopadding_buffer(&mut nopadding_buf)
-                        .to_vec()
+                    let mut scratch = Vec::new();
+                    let bytes = frame_buffer.as_nopadding_buffer(&mut scratch);
+                    buf.extend_from_slice(bytes);
+                    buf
                 };
                 (live_width as i32, live_height as i32, data)
             }
@@ -161,7 +180,11 @@ impl GraphicsCaptureApiHandler for Capturer {
             data: frame_data,
         };
 
-        let _ = self.tx.try_send(Frame::Video(VideoFrame::BGRA(bgr_frame)));
+        if let Err(mpsc::TrySendError::Full(Frame::Video(VideoFrame::BGRA(dropped)))) =
+            self.tx.try_send(Frame::Video(VideoFrame::BGRA(bgr_frame)))
+        {
+            self.spare_buf = Some(dropped.data);
+        }
         Ok(())
     }
 

@@ -70,7 +70,10 @@ use x11rb::{
 
 use crate::{
     capturer::{Area, FrameSender, Options},
-    frame::{BGRAFrame, Frame, VideoFrame, bgrx_to_bgra_in_place, bgrx_to_bgra_rect_into},
+    frame::{
+        BGRAFrame, Frame, VideoFrame, bgrx_to_bgra_in_place, bgrx_to_bgra_rect_in_place,
+        bgrx_to_bgra_rect_into,
+    },
 };
 
 use super::error::LinCapError;
@@ -145,6 +148,8 @@ struct EncodedFrame {
     width: i32,
     height: i32,
     data: Vec<u8>,
+    /// True when `data` was drawn from (and can be recycled back into) `crop_spare`.
+    used_spare: bool,
 }
 
 /// Why a grab did not produce pixels.
@@ -319,13 +324,20 @@ fn capture_loop(
     let mut grabber = X11Grabber::new(conn, grab);
 
     let mut warnings = Warnings::default();
+    let mut crop_spare: Option<Vec<u8>> = None;
     // Absolute deadline, not `sleep(interval)`: a slow grab must not add up to a
     // drifting frame rate. The first iteration has no wait at all.
     let mut next = Instant::now();
 
     while !stop.load(Ordering::Relaxed) {
-        match grab_frame(&mut grabber, crop_area.as_ref(), &mut warnings) {
+        match grab_frame(
+            &mut grabber,
+            crop_area.as_ref(),
+            &mut crop_spare,
+            &mut warnings,
+        ) {
             Ok(Some(encoded)) => {
+                let used_spare = encoded.used_spare;
                 let frame = Frame::Video(VideoFrame::BGRA(BGRAFrame {
                     display_time: SystemTime::now(),
                     width: encoded.width,
@@ -337,6 +349,11 @@ fn capture_loop(
                     // The consumer is behind. Dropping the newest frame is the
                     // documented contract; blocking would stall the capture
                     // thread and the tiny bounded queue would stay full.
+                    Err(TrySendError::Full(Frame::Video(VideoFrame::BGRA(dropped))))
+                        if used_spare =>
+                    {
+                        crop_spare = Some(dropped.data);
+                    }
                     Err(TrySendError::Full(_)) => {}
                     Err(TrySendError::Disconnected(_)) => {
                         eprintln!("x11: frame receiver disconnected; stopping capture");
@@ -674,6 +691,7 @@ impl X11Grabber {
 fn grab_frame(
     grabber: &mut X11Grabber,
     crop_area: Option<&Area>,
+    crop_spare: &mut Option<Vec<u8>>,
     warnings: &mut Warnings,
 ) -> Result<Option<EncodedFrame>, String> {
     let reply = match grabber.snapshot() {
@@ -716,7 +734,7 @@ fn grab_frame(
         return Ok(None);
     }
 
-    match encode_bgra_owned(reply.data, width, height, crop_area) {
+    match encode_bgra_owned_with_spare(reply.data, width, height, crop_area, Some(crop_spare)) {
         Some(frame) => Ok(Some(frame)),
         None => {
             if !warnings.layout {
@@ -804,13 +822,16 @@ fn composite_available(conn: &RustConnection, window: Window) -> bool {
 ///
 /// `source` must already be validated as tightly packed 32-bpp `B,G,R,X` with
 /// at least `width * height * 4` bytes. Uncropped frames (or crops outside /
-/// covering the full frame) are converted in-place with zero extra allocation;
-/// sub-rectangle crops convert only the kept pixels in a single pass.
-fn encode_bgra_owned(
+/// covering the full frame) are converted in-place with zero extra allocation.
+/// Large sub-rectangle crops (`out_len >= source.capacity() / 2`) compact and
+/// convert in-place inside `source`; smaller crops reuse `spare` (shrinking if
+/// oversized) so a tiny crop of a large frame never pins the full reply buffer.
+fn encode_bgra_owned_with_spare(
     mut source: Vec<u8>,
     width: usize,
     height: usize,
     crop_area: Option<&Area>,
+    spare: Option<&mut Option<Vec<u8>>>,
 ) -> Option<EncodedFrame> {
     let full_len = width.checked_mul(height)?.checked_mul(4)?;
     if source.len() < full_len {
@@ -829,6 +850,7 @@ fn encode_bgra_owned(
             width: width as i32,
             height: height as i32,
             data: source,
+            used_spare: false,
         });
     };
 
@@ -840,11 +862,37 @@ fn encode_bgra_owned(
             width: width as i32,
             height: height as i32,
             data: source,
+            used_spare: false,
         });
     }
 
     let out_len = crop_width * crop_height * 4;
-    let mut data = Vec::with_capacity(out_len);
+    if out_len >= source.capacity() / 2 {
+        let written =
+            bgrx_to_bgra_rect_in_place(&mut source, width * 4, x, y, crop_width, crop_height)?;
+        if written != out_len {
+            return None;
+        }
+        source.truncate(written);
+        return Some(EncodedFrame {
+            width: crop_width as i32,
+            height: crop_height as i32,
+            data: source,
+            used_spare: false,
+        });
+    }
+
+    let mut data = match spare.and_then(Option::take) {
+        Some(mut buf) => {
+            buf.clear();
+            if buf.capacity() > out_len.saturating_mul(2) {
+                buf.shrink_to(out_len);
+            }
+            buf.reserve(out_len);
+            buf
+        }
+        None => Vec::with_capacity(out_len),
+    };
     bgrx_to_bgra_rect_into(&source, width * 4, x, y, crop_width, crop_height, &mut data);
     if data.len() != out_len {
         return None;
@@ -853,7 +901,18 @@ fn encode_bgra_owned(
         width: crop_width as i32,
         height: crop_height as i32,
         data,
+        used_spare: true,
     })
+}
+
+#[cfg(test)]
+fn encode_bgra_owned(
+    source: Vec<u8>,
+    width: usize,
+    height: usize,
+    crop_area: Option<&Area>,
+) -> Option<EncodedFrame> {
+    encode_bgra_owned_with_spare(source, width, height, crop_area, None)
 }
 
 /// Compute the crop rectangle for `area` inside a `width`x`height` frame.
@@ -1194,6 +1253,63 @@ mod tests {
         let frame = encode_bgra_owned(source, 4, 3, Some(&outside)).unwrap();
         assert_eq!((frame.width, frame.height), (4, 3));
         assert_eq!(frame.data.len(), 4 * 3 * 4);
+    }
+
+    #[test]
+    fn encode_bgra_reuses_source_for_large_crops_and_spare_for_small_crops() {
+        let mut source = Vec::new();
+        for index in 0..64u8 {
+            source.extend_from_slice(&[index, index.wrapping_add(1), index.wrapping_add(2), 0]);
+        }
+
+        // Large crop (7x8 = 56 px >= 64/2 = 32 px) starting at x=1, y=0 forces
+        // overlapping rows and must compact in-place with zero extra allocation.
+        let large = area(1.0, 0.0, 7.0, 8.0);
+        let mut spare = Some(Vec::with_capacity(16));
+        let frame =
+            encode_bgra_owned_with_spare(source.clone(), 8, 8, Some(&large), Some(&mut spare))
+                .unwrap();
+        assert!(!frame.used_spare);
+        assert_eq!((frame.width, frame.height), (7, 8));
+        assert!(spare.is_some(), "large crop must not consume spare");
+        for y in 0..8usize {
+            for x in 0..7usize {
+                let src_i = y * 8 + (x + 1);
+                let dst_i = (y * 7 + x) * 4;
+                assert_eq!(
+                    &frame.data[dst_i..dst_i + 4],
+                    &[
+                        src_i as u8,
+                        (src_i as u8).wrapping_add(1),
+                        (src_i as u8).wrapping_add(2),
+                        255
+                    ]
+                );
+            }
+        }
+        // Verify exact pointer reuse when passing owned `source` directly.
+        let owned = source.clone();
+        let owned_ptr = owned.as_ptr();
+        let frame_direct = encode_bgra_owned_with_spare(owned, 8, 8, Some(&large), None).unwrap();
+        assert_eq!(frame_direct.data.as_ptr(), owned_ptr);
+
+        // Small crop (2x2 = 4 px < 64/2 = 32 px) consumes and reuses `spare`.
+        let small = area(2.0, 3.0, 2.0, 2.0);
+        let spare_buf = Vec::with_capacity(16);
+        let spare_ptr = spare_buf.as_ptr();
+        let mut spare = Some(spare_buf);
+        let frame =
+            encode_bgra_owned_with_spare(source, 8, 8, Some(&small), Some(&mut spare)).unwrap();
+        assert!(frame.used_spare);
+        assert!(spare.is_none());
+        assert_eq!(frame.data.as_ptr(), spare_ptr);
+        assert_eq!((frame.width, frame.height), (2, 2));
+        assert_eq!(
+            frame.data,
+            vec![
+                26, 27, 28, 255, 27, 28, 29, 255, 34, 35, 36, 255, 35, 36, 37, 255
+            ]
+        );
     }
 
     #[test]

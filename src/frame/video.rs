@@ -478,6 +478,61 @@ pub(crate) fn bgrx_to_bgra_rect_into(
     }
 }
 
+/// In-place rectangle crop + BGRx -> BGRA conversion inside `buf`.
+///
+/// Compacts rows forward from `(x, y)` to index `0` and converts each row to
+/// BGRA. Uses the fused SIMD path whenever source and destination rows are
+/// identical or disjoint, falling back to `copy_within` + in-place SIMD when
+/// they overlap. Returns `Some(out_len)` on success or `None` if the rectangle
+/// exceeds `buf`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
+pub(crate) fn bgrx_to_bgra_rect_in_place(
+    buf: &mut [u8],
+    src_stride_bytes: usize,
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+) -> Option<usize> {
+    let x_bytes = x.checked_mul(4)?;
+    let row_bytes = width.checked_mul(4)?;
+    let row_end = x_bytes.checked_add(row_bytes)?;
+    if row_end > src_stride_bytes || width == 0 || height == 0 {
+        return None;
+    }
+    let out_len = row_bytes.checked_mul(height)?;
+    let last_row_off = y
+        .checked_add(height - 1)
+        .and_then(|r| r.checked_mul(src_stride_bytes))?;
+    let needed_src = last_row_off.checked_add(row_end)?;
+    if buf.len() < needed_src {
+        return None;
+    }
+
+    for r in 0..height {
+        let src_off = (y + r) * src_stride_bytes + x_bytes;
+        let dst_off = r * row_bytes;
+        // Since `row_bytes <= src_stride_bytes`, `dst_off <= src_off` always holds.
+        if dst_off == src_off || dst_off + row_bytes <= src_off {
+            // SAFETY: Bounds checked above; `src` and `dst` row ranges are either
+            // identical or disjoint, matching `bgrx_to_bgra`'s contract.
+            unsafe {
+                let base = buf.as_mut_ptr();
+                video_simd::bgrx_to_bgra(base.add(src_off), base.add(dst_off), width);
+            }
+        } else {
+            buf.copy_within(src_off..src_off + row_bytes, dst_off);
+            // SAFETY: `dst_off..dst_off + row_bytes` is in-bounds and converted in-place.
+            unsafe {
+                let dst_ptr = buf.as_mut_ptr().add(dst_off);
+                video_simd::bgrx_to_bgra(dst_ptr, dst_ptr, width);
+            }
+        }
+    }
+    Some(out_len)
+}
+
 /// Copy `height` rows of `row_len` bytes spaced by `stride_bytes` into `dst`.
 /// Handles arbitrary byte strides (including strides not divisible by 4).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]

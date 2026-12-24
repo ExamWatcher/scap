@@ -43,10 +43,180 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
+use scap::capturer::{Capturer, Options};
 use scap::frame::{
-    BGRAFrame, Frame, VideoFrame, convert_bgra_to_rgb, convert_bgrx_to_bgra, convert_rgb_to_bgra,
-    convert_rgbx_to_bgra, convert_xbgr_to_bgra, get_cropped_data, remove_alpha_channel,
+    AudioFrame, BGRAFrame, BGRFrame, BGRxFrame, Frame, RGBFrame, RGBxFrame, VideoFrame, XBGRFrame,
+    YUVFrame, convert_bgra_to_rgb, convert_bgrx_to_bgra, convert_rgb_to_bgra, convert_rgbx_to_bgra,
+    convert_xbgr_to_bgra, get_cropped_data, remove_alpha_channel,
 };
+use scap::{Display, Target, Window};
+
+#[cfg(not(feature = "hotpath-alloc"))]
+mod alloc_tracker {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+
+    pub struct CountingAllocator;
+
+    static ALLOC_COUNT: AtomicU64 = AtomicU64::new(0);
+    static DEALLOC_COUNT: AtomicU64 = AtomicU64::new(0);
+    static ALLOC_BYTES: AtomicU64 = AtomicU64::new(0);
+    static LIVE_BYTES: AtomicI64 = AtomicI64::new(0);
+    static PEAK_LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+    #[inline]
+    fn record_alloc(size: usize) {
+        ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        ALLOC_BYTES.fetch_add(size as u64, Ordering::Relaxed);
+        let live = LIVE_BYTES.fetch_add(size as i64, Ordering::Relaxed) + size as i64;
+        if live > 0 {
+            let live_u = live as u64;
+            let mut peak = PEAK_LIVE_BYTES.load(Ordering::Relaxed);
+            while live_u > peak {
+                match PEAK_LIVE_BYTES.compare_exchange_weak(
+                    peak,
+                    live_u,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => peak = actual,
+                }
+            }
+        }
+    }
+
+    unsafe impl GlobalAlloc for CountingAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let ptr = unsafe { System.alloc(layout) };
+            if !ptr.is_null() {
+                record_alloc(layout.size());
+            }
+            ptr
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            DEALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+            LIVE_BYTES.fetch_sub(layout.size() as i64, Ordering::Relaxed);
+            unsafe { System.dealloc(ptr, layout) };
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
+            if !new_ptr.is_null() {
+                ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+                DEALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+                ALLOC_BYTES.fetch_add(new_size as u64, Ordering::Relaxed);
+                let delta = new_size as i64 - layout.size() as i64;
+                let live = LIVE_BYTES.fetch_add(delta, Ordering::Relaxed) + delta;
+                if live > 0 {
+                    let live_u = live as u64;
+                    let mut peak = PEAK_LIVE_BYTES.load(Ordering::Relaxed);
+                    while live_u > peak {
+                        match PEAK_LIVE_BYTES.compare_exchange_weak(
+                            peak,
+                            live_u,
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                        ) {
+                            Ok(_) => break,
+                            Err(actual) => peak = actual,
+                        }
+                    }
+                }
+            }
+            new_ptr
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    pub struct AllocStats {
+        pub allocs: u64,
+        pub bytes: u64,
+        pub peak_live: u64,
+    }
+
+    pub fn reset() {
+        ALLOC_COUNT.store(0, Ordering::Relaxed);
+        DEALLOC_COUNT.store(0, Ordering::Relaxed);
+        ALLOC_BYTES.store(0, Ordering::Relaxed);
+        let cur = LIVE_BYTES.load(Ordering::Relaxed).max(0) as u64;
+        PEAK_LIVE_BYTES.store(cur, Ordering::Relaxed);
+    }
+
+    pub fn snapshot() -> AllocStats {
+        AllocStats {
+            allocs: ALLOC_COUNT.load(Ordering::Relaxed),
+            bytes: ALLOC_BYTES.load(Ordering::Relaxed),
+            peak_live: PEAK_LIVE_BYTES.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[cfg(not(feature = "hotpath-alloc"))]
+#[global_allocator]
+static GLOBAL_ALLOC: alloc_tracker::CountingAllocator = alloc_tracker::CountingAllocator;
+
+#[cfg(feature = "hotpath-alloc")]
+mod alloc_tracker {
+    #[derive(Clone, Copy)]
+    pub struct AllocStats {
+        pub allocs: u64,
+        pub bytes: u64,
+        pub peak_live: u64,
+    }
+    pub fn reset() {}
+    pub fn snapshot() -> AllocStats {
+        AllocStats {
+            allocs: 0,
+            bytes: 0,
+            peak_live: 0,
+        }
+    }
+}
+
+fn peak_rss_mb() -> Option<f64> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmHWM:") {
+                let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                return Some(kb as f64 / 1024.0);
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+fn print_struct_sizes() {
+    println!("--- struct sizes (bytes) ---");
+    let rows = [
+        ("Frame", std::mem::size_of::<Frame>()),
+        ("VideoFrame", std::mem::size_of::<VideoFrame>()),
+        ("YUVFrame", std::mem::size_of::<YUVFrame>()),
+        ("BGRAFrame", std::mem::size_of::<BGRAFrame>()),
+        ("RGBFrame", std::mem::size_of::<RGBFrame>()),
+        ("BGRFrame", std::mem::size_of::<BGRFrame>()),
+        ("RGBxFrame", std::mem::size_of::<RGBxFrame>()),
+        ("XBGRFrame", std::mem::size_of::<XBGRFrame>()),
+        ("BGRxFrame", std::mem::size_of::<BGRxFrame>()),
+        ("AudioFrame", std::mem::size_of::<AudioFrame>()),
+        ("Options", std::mem::size_of::<Options>()),
+        ("Capturer", std::mem::size_of::<Capturer>()),
+        ("Target", std::mem::size_of::<Target>()),
+        ("Window", std::mem::size_of::<Window>()),
+        ("Display", std::mem::size_of::<Display>()),
+    ];
+    for (name, size) in rows {
+        println!("  {name:<16} {size:>4} B");
+    }
+    println!();
+}
 
 /// Frame geometry. 1280x720 keeps one pre-built set of frames under ~90 MB
 /// while still being large enough that per-call overhead is noise.
@@ -102,15 +272,23 @@ fn report(
     dst_bytes: usize,
     count: usize,
     elapsed: Duration,
+    stats: alloc_tracker::AllocStats,
     checksum: usize,
 ) {
     let per_frame = elapsed.as_secs_f64() / count as f64;
     // Bytes logically touched per frame: one read of source, one write of output.
     let moved = (src_bytes + dst_bytes) * count;
     let gbs = moved as f64 / elapsed.as_secs_f64() / 1e9;
+    let allocs_pf = stats.allocs as f64 / count as f64;
+    let bytes_pf = stats.bytes as f64 / count as f64;
+    let peak_mb = stats.peak_live as f64 / (1024.0 * 1024.0);
     println!(
-        "{name:<28} {:>8.3} ms/frame   {gbs:>6.2} GB/s   (sink {checksum:x})",
-        per_frame * 1e3
+        "{name:<26} {:>7.3} ms/f  {:>6.2} GB/s  alloc {:>4.2}/f  {:>10.0} B/f  peak {:>6.1} MB  (sink {checksum:x})",
+        per_frame * 1e3,
+        gbs,
+        allocs_pf,
+        bytes_pf,
+        peak_mb,
     );
 }
 
@@ -128,14 +306,18 @@ fn bench(
     mut call: impl FnMut(&mut [Vec<u8>]) -> usize,
 ) {
     let mut frames = synth_frames(w, h, count, src_bpp);
+    alloc_tracker::reset();
     let start = Instant::now();
     let checksum = call(&mut frames);
+    let elapsed = start.elapsed();
+    let stats = alloc_tracker::snapshot();
     report(
         name,
         frame_bytes(w, h, src_bpp),
         frame_bytes(w, h, dst_bpp),
         count,
-        start.elapsed(),
+        elapsed,
+        stats,
         checksum,
     );
 }
@@ -238,6 +420,7 @@ fn call_crop_rows(frames: &mut [Vec<u8>], stride_px: usize, w: usize, h: usize) 
 fn bench_frame_queue_delivery() {
     const ITERS: usize = 200_000;
     let (tx, rx) = std::sync::mpsc::sync_channel::<Frame>(1);
+    alloc_tracker::reset();
     let start = Instant::now();
     let mut received = 0usize;
     for i in 0..ITERS {
@@ -256,10 +439,14 @@ fn bench_frame_queue_delivery() {
         }
     }
     let elapsed = start.elapsed();
+    let stats = alloc_tracker::snapshot();
     let per_op_ns = elapsed.as_secs_f64() * 1e9 / ITERS as f64;
     println!(
-        "{:<28} {:>8.1} ns/op     ({received} delivered, {ITERS} sends)",
-        "queue try_send/try_recv", per_op_ns
+        "{:<26} {:>7.1} ns/op  alloc {:>4.2}/op  {:>8.0} B/op  ({received} delivered, {ITERS} sends)",
+        "queue try_send/try_recv",
+        per_op_ns,
+        stats.allocs as f64 / ITERS as f64,
+        stats.bytes as f64 / ITERS as f64,
     );
 }
 
@@ -291,14 +478,18 @@ fn run_suite(label: &str, w: usize, h: usize, count: usize, pad_px: usize) {
 
     let stride_px = w + pad_px;
     let mut padded = synth_padded_frames(w, h, stride_px, count);
+    alloc_tracker::reset();
     let start = Instant::now();
     let checksum = call_crop_rows(&mut padded, stride_px, w, h);
+    let elapsed = start.elapsed();
+    let stats = alloc_tracker::snapshot();
     report(
         "crop padded rows",
         frame_bytes(stride_px, h, 4),
         bgra_len,
         count,
-        start.elapsed(),
+        elapsed,
+        stats,
         checksum,
     );
     println!();
@@ -316,8 +507,12 @@ fn main() {
         cfg!(feature = "hotpath-alloc"),
     );
 
+    print_struct_sizes();
     run_suite("720p", W, H, FRAMES, 16);
     run_suite("1080p", FULL_HD_W, FULL_HD_H, FULL_HD_FRAMES, 64);
     println!("--- channel delivery ---");
     bench_frame_queue_delivery();
+    if let Some(rss) = peak_rss_mb() {
+        println!("\npeak RSS (VmHWM): {rss:.1} MB");
+    }
 }
