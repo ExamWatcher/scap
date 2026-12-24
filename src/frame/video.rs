@@ -1,18 +1,18 @@
 //! Frame payloads plus the pixel-layout conversions the engine runs on every
 //! captured frame.
 //!
-//! A 1080p60 BGRA frame is ~8.3 MB, so the converters below are shaped for the
-//! widest load/store LLVM will emit: fixed-stride `chunks_exact` loops that read
-//! one `u32` per pixel and write one `u32` per pixel, with the channel shuffle
-//! expressed as masks on that word. All conversions go through
-//! `u32::from_le_bytes` / `u32::to_le_bytes` (and `.to_le()` before a raw store)
-//! so the byte orders named in the comments hold on any endianness - on the
-//! little-endian targets this crate supports those are all no-ops.
+//! A 1080p60 BGRA frame is ~8.3 MB, so the converters below delegate to
+//! zero-dependency SIMD kernels in `video_simd` (runtime AVX2/SSSE3/SSE2 on
+//! `x86_64`, NEON on `aarch64`, packed scalar fallback elsewhere). All
+//! conversions preserve little-endian byte order on every architecture.
 //!
-//! Each converter exists twice: `*_into` appends into a caller-owned buffer (the
-//! hot path - the caller reuses a single allocation for every frame) and the
-//! original `Vec`-in/`Vec`-out helper, which now only sizes a buffer and calls
-//! `*_into`. Keeping one implementation means the tests can compare them.
+//! Each converter is offered in up to three shapes:
+//! - `*_into`: appends into a caller-owned buffer with no zero-fill memset;
+//! - `*_in_place`: converts a tightly-packed buffer inside its own allocation;
+//! - `*_strided_into` / `*_rect_into`: single-pass padded or cropped conversion.
+//!
+//! Public `Vec`-in/`Vec`-out functions retain their exact signatures and run
+//! in-place whenever possible to eliminate redundant full-frame allocations.
 
 use std::time::SystemTime;
 
@@ -107,171 +107,486 @@ pub enum FrameData<'a> {
     BGR0(&'a [u8]),
 }
 
+use super::video_simd;
+
 // ---------------------------------------------------------------------------
-// Channel shuffles.
+// Crate-internal conversion helpers.
 //
-// A "word" is the little-endian `u32` formed by the four bytes of one source
-// pixel, so `0x0000_00ff` is source byte 0, `0x0000_ff00` is byte 1, and so on.
-// The output bytes are the little-endian bytes of the returned word, i.e. byte 0
-// of the result is `word & 0xff`.
-// ---------------------------------------------------------------------------
-
-/// `[r,g,b,_]` -> `[b,g,r,255]`. RGBx and RGB share this shuffle: the fourth
-/// source byte is padding, and `append_bgra::<3>` loads it as 0 anyway, so
-/// masking it out is free.
-#[inline(always)]
-const fn rgb_to_bgra_word(v: u32) -> u32 {
-    (v & 0x0000_ff00) | ((v >> 16) & 0x0000_00ff) | ((v & 0x0000_00ff) << 16) | 0xff00_0000
-}
-
-/// `[_,b,g,r]` (XBGR) -> `[b,g,r,255]`: shifting drops the padding byte and
-/// slides the three colour bytes down.
-#[inline(always)]
-const fn xbgr_to_bgra_word(v: u32) -> u32 {
-    (v >> 8) | 0xff00_0000
-}
-
-/// `[b,g,r,_]` (BGRx) -> `[b,g,r,255]`: the colour bytes are already in order.
-#[inline(always)]
-const fn bgrx_to_bgra_word(v: u32) -> u32 {
-    (v & 0x00ff_ffff) | 0xff00_0000
-}
-
-/// `[b,g,r,_]` -> `[b,g,r]` (low three bytes): drop the alpha slot.
-#[inline(always)]
-const fn bgra_to_bgr_word(v: u32) -> u32 {
-    v & 0x00ff_ffff
-}
-
-/// `[b,g,r,_]` -> `[r,g,b]` (low three bytes): BGRA to RGB.
-#[inline(always)]
-const fn bgra_to_rgb_word(v: u32) -> u32 {
-    ((v >> 16) & 0x0000_00ff) | (v & 0x0000_ff00) | ((v & 0x0000_00ff) << 16)
-}
-
-/// Append one opaque BGRA pixel per `SRC_BPP`-byte source pixel.
-///
-/// `push` costs a capacity check and a bounds check per *byte* - four of each per
-/// pixel. This does one `u32` load, three bit ops and one `u32` store per pixel,
-/// a shape LLVM recognises as a byte shuffle and vectorises across the row.
-///
-/// The pixels are written into the destination's *spare capacity* rather than
-/// after a `Vec::resize`: sizing first memsets the whole 8 MB frame and then
-/// overwrites it, which measured ~2x slower than these untimed stores (see the
-/// `reused buf` vs `public wrapper` rows of `timing_report`).
-#[inline(always)]
-fn append_bgra<const SRC_BPP: usize>(src: &[u8], dst: &mut Vec<u8>, shuffle: impl Fn(u32) -> u32) {
-    let pixels = src.len() / SRC_BPP;
-    let start = dst.len();
-    dst.reserve(pixels * 4);
-
-    // SAFETY: `reserve` above guarantees `pixels * 4` writable bytes past
-    // `start`. Each iteration stores exactly one `u32` (an unaligned store, 4
-    // bytes) and there are exactly `pixels` iterations, so the stores tile
-    // `start..start + pixels * 4` with no gaps and no overrun; `set_len` is
-    // called only after every one of those bytes is initialised. `as_mut_ptr` is
-    // read once, after the last reallocation, and `dst` is not touched while the
-    // raw pointer is live.
-    unsafe {
-        let mut out = dst.as_mut_ptr().add(start).cast::<u32>();
-        for pixel in src.chunks_exact(SRC_BPP) {
-            // For SRC_BPP == 4 this is one `u32` load; for 3 the padding byte is
-            // left at 0, which the shuffle masks away anyway.
-            let mut word = [0u8; 4];
-            word[..SRC_BPP].copy_from_slice(pixel);
-            // `.to_le()` makes the host-order store reproduce `to_le_bytes()`;
-            // it is the identity on every little-endian target.
-            out.write_unaligned(shuffle(u32::from_le_bytes(word)).to_le());
-            out = out.add(1);
-        }
-        dst.set_len(start + pixels * 4);
-    }
-}
-
-/// Append three bytes per source pixel, produced by `shuffle` from the pixel's
-/// `[b,g,r,_]` word.
-///
-/// A 3-byte store cannot be a `u32` store without overlapping the next pixel's
-/// first byte, and overlapping stores stop LLVM from vectorising. So this keeps
-/// the destination *sized up front* and walks a fixed-stride `chunks_exact_mut(3)`
-/// window: with both strides known and no growth branch in the loop, LLVM emits
-/// wide loads and a byte-compress store. Measured ~1.2x faster than the previous
-/// `vec![0; n]` + per-byte stores, and clearly faster than per-pixel
-/// `extend_from_slice`, whose store sits behind an opaque capacity check that
-/// blocks vectorisation.
-///
-/// The one-off zero-fill of a fresh buffer is the price of that vectorisation.
-/// Packing four pixels into three `u32` stores (12-byte output groups) or a
-/// `wide`/`std::simd` compress shuffle is the next step if this ever lands on the
-/// Linux path; today it is only the macOS `BGR`/`RGB` frame builders.
-#[inline(always)]
-fn append_rgb(src: &[u8], dst: &mut Vec<u8>, shuffle: impl Fn(u32) -> u32) {
-    let pixels = src.len() / 4;
-    let start = dst.len();
-    // Grows `dst` once and fills the new tail with zeros so the fixed-size
-    // windows below can be written in place; no second buffer is allocated.
-    dst.resize(start + pixels * 3, 0);
-
-    let out = &mut dst[start..];
-    for (pixel, window) in src.chunks_exact(4).zip(out.chunks_exact_mut(3)) {
-        let v = u32::from_le_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]);
-        window.copy_from_slice(&shuffle(v).to_le_bytes()[..3]);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Layout converters. `*_into` appends to `dst` (callers size or reserve it);
-// none of them allocate a second buffer internally.
+// - `*_into` appends to `dst` without allocating a second buffer and without
+//   zero-filling spare capacity first.
+// - `*_in_place` converts a tightly packed buffer inside its own allocation
+//   (zero allocations, zero page faults) and returns the new valid byte length.
+// - `*_strided_into` / `*_rect_into` process padded or cropped rows in a single
+//   `reserve` + pass instead of resizing per row or allocating a scratch frame.
 // ---------------------------------------------------------------------------
 
 /// Append tightly-packed RGBx pixels to `dst` as opaque BGRA.
+#[cfg(test)]
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn rgbx_to_bgra_into(src: &[u8], dst: &mut Vec<u8>) {
-    append_bgra::<4>(src, dst, rgb_to_bgra_word);
+    let pixels = src.len() / 4;
+    if pixels == 0 {
+        return;
+    }
+    let start = dst.len();
+    let out_len = pixels * 4;
+    dst.reserve(out_len);
+    // SAFETY: `reserve(out_len)` guarantees writable spare capacity past
+    // `start`; `src` and `dst` are disjoint; `rgbx_to_bgra` initializes every
+    // byte in `start..start + out_len`.
+    unsafe {
+        video_simd::rgbx_to_bgra(src.as_ptr(), dst.as_mut_ptr().add(start), pixels);
+        dst.set_len(start + out_len);
+    }
+}
+
+/// Convert tightly-packed RGBx pixels to opaque BGRA in-place.
+/// Returns the resulting valid byte length (`(buf.len() / 4) * 4`).
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
+pub(crate) fn rgbx_to_bgra_in_place(buf: &mut [u8]) -> usize {
+    let pixels = buf.len() / 4;
+    if pixels > 0 {
+        let ptr = buf.as_mut_ptr();
+        // SAFETY: `ptr` is valid for `pixels * 4` bytes and `src == dst`.
+        unsafe {
+            video_simd::rgbx_to_bgra(ptr, ptr, pixels);
+        }
+    }
+    pixels * 4
 }
 
 /// Append tightly-packed RGB pixels to `dst` as opaque BGRA.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn rgb_to_bgra_into(src: &[u8], dst: &mut Vec<u8>) {
-    append_bgra::<3>(src, dst, rgb_to_bgra_word);
+    let pixels = src.len() / 3;
+    if pixels == 0 {
+        return;
+    }
+    let start = dst.len();
+    let out_len = pixels * 4;
+    dst.reserve(out_len);
+    // SAFETY: `reserve(out_len)` guarantees writable spare capacity past
+    // `start`; `src` and `dst` are disjoint; `rgb_to_bgra` initializes every
+    // byte in `start..start + out_len`.
+    unsafe {
+        video_simd::rgb_to_bgra(src.as_ptr(), dst.as_mut_ptr().add(start), pixels);
+        dst.set_len(start + out_len);
+    }
 }
 
 /// Append tightly-packed XBGR pixels to `dst` as opaque BGRA.
+#[cfg(test)]
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn xbgr_to_bgra_into(src: &[u8], dst: &mut Vec<u8>) {
-    append_bgra::<4>(src, dst, xbgr_to_bgra_word);
+    let pixels = src.len() / 4;
+    if pixels == 0 {
+        return;
+    }
+    let start = dst.len();
+    let out_len = pixels * 4;
+    dst.reserve(out_len);
+    // SAFETY: `reserve(out_len)` guarantees writable spare capacity past
+    // `start`; `src` and `dst` are disjoint; `xbgr_to_bgra` initializes every
+    // byte in `start..start + out_len`.
+    unsafe {
+        video_simd::xbgr_to_bgra(src.as_ptr(), dst.as_mut_ptr().add(start), pixels);
+        dst.set_len(start + out_len);
+    }
+}
+
+/// Convert tightly-packed XBGR pixels to opaque BGRA in-place.
+/// Returns the resulting valid byte length (`(buf.len() / 4) * 4`).
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
+pub(crate) fn xbgr_to_bgra_in_place(buf: &mut [u8]) -> usize {
+    let pixels = buf.len() / 4;
+    if pixels > 0 {
+        let ptr = buf.as_mut_ptr();
+        // SAFETY: `ptr` is valid for `pixels * 4` bytes and `src == dst`.
+        unsafe {
+            video_simd::xbgr_to_bgra(ptr, ptr, pixels);
+        }
+    }
+    pixels * 4
 }
 
 /// Append tightly-packed BGRx pixels to `dst` as opaque BGRA.
+#[cfg(test)]
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn bgrx_to_bgra_into(src: &[u8], dst: &mut Vec<u8>) {
-    append_bgra::<4>(src, dst, bgrx_to_bgra_word);
+    let pixels = src.len() / 4;
+    if pixels == 0 {
+        return;
+    }
+    let start = dst.len();
+    let out_len = pixels * 4;
+    dst.reserve(out_len);
+    // SAFETY: `reserve(out_len)` guarantees writable spare capacity past
+    // `start`; `src` and `dst` are disjoint; `bgrx_to_bgra` initializes every
+    // byte in `start..start + out_len`.
+    unsafe {
+        video_simd::bgrx_to_bgra(src.as_ptr(), dst.as_mut_ptr().add(start), pixels);
+        dst.set_len(start + out_len);
+    }
+}
+
+/// Convert tightly-packed BGRx pixels to opaque BGRA in-place.
+/// Returns the resulting valid byte length (`(buf.len() / 4) * 4`).
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
+pub(crate) fn bgrx_to_bgra_in_place(buf: &mut [u8]) -> usize {
+    let pixels = buf.len() / 4;
+    if pixels > 0 {
+        let ptr = buf.as_mut_ptr();
+        // SAFETY: `ptr` is valid for `pixels * 4` bytes and `src == dst`.
+        unsafe {
+            video_simd::bgrx_to_bgra(ptr, ptr, pixels);
+        }
+    }
+    pixels * 4
 }
 
 /// Append BGRA pixels to `dst` as RGB (alpha dropped, channels reordered).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn bgra_to_rgb_into(src: &[u8], dst: &mut Vec<u8>) {
-    append_rgb(src, dst, bgra_to_rgb_word);
+    let pixels = src.len() / 4;
+    if pixels == 0 {
+        return;
+    }
+    let start = dst.len();
+    let out_len = pixels * 3;
+    dst.reserve(out_len);
+    // SAFETY: `reserve(out_len)` guarantees writable spare capacity past
+    // `start`; `src` and `dst` are disjoint; `bgra_to_rgb` initializes every
+    // byte in `start..start + out_len` with no zero-fill memset.
+    unsafe {
+        video_simd::bgra_to_rgb(src.as_ptr(), dst.as_mut_ptr().add(start), pixels);
+        dst.set_len(start + out_len);
+    }
+}
+
+/// Convert tightly-packed BGRA pixels to RGB in-place.
+/// Returns the resulting valid byte length (`(buf.len() / 4) * 3`).
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
+pub(crate) fn bgra_to_rgb_in_place(buf: &mut [u8]) -> usize {
+    let pixels = buf.len() / 4;
+    if pixels > 0 {
+        let ptr = buf.as_mut_ptr();
+        // SAFETY: `ptr` is valid for `pixels * 4` bytes and `src == dst`.
+        unsafe {
+            video_simd::bgra_to_rgb(ptr, ptr, pixels);
+        }
+    }
+    pixels * 3
 }
 
 /// Append BGRA pixels to `dst` as BGR (alpha dropped, channels unchanged).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn drop_alpha_into(src: &[u8], dst: &mut Vec<u8>) {
-    append_rgb(src, dst, bgra_to_bgr_word);
+    let pixels = src.len() / 4;
+    if pixels == 0 {
+        return;
+    }
+    let start = dst.len();
+    let out_len = pixels * 3;
+    dst.reserve(out_len);
+    // SAFETY: `reserve(out_len)` guarantees writable spare capacity past
+    // `start`; `src` and `dst` are disjoint; `drop_alpha` initializes every
+    // byte in `start..start + out_len` with no zero-fill memset.
+    unsafe {
+        video_simd::drop_alpha(src.as_ptr(), dst.as_mut_ptr().add(start), pixels);
+        dst.set_len(start + out_len);
+    }
+}
+
+/// Convert tightly-packed BGRA pixels to BGR in-place (alpha dropped).
+/// Returns the resulting valid byte length (`(buf.len() / 4) * 3`).
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
+pub(crate) fn drop_alpha_in_place(buf: &mut [u8]) -> usize {
+    let pixels = buf.len() / 4;
+    if pixels > 0 {
+        let ptr = buf.as_mut_ptr();
+        // SAFETY: `ptr` is valid for `pixels * 4` bytes and `src == dst`.
+        unsafe {
+            video_simd::drop_alpha(ptr, ptr, pixels);
+        }
+    }
+    pixels * 3
+}
+
+/// Single-pass strided BGRA -> BGR conversion: reserves once and converts
+/// `height` rows of `width` pixels from rows spaced by `stride_bytes`.
+/// Leaves `dst` untouched if the input slice is shorter than required.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
+pub(crate) fn drop_alpha_strided_into(
+    src: &[u8],
+    stride_bytes: usize,
+    width: usize,
+    height: usize,
+    dst: &mut Vec<u8>,
+) {
+    let Some(row_src) = width.checked_mul(4) else {
+        return;
+    };
+    let Some(row_dst) = width.checked_mul(3) else {
+        return;
+    };
+    if row_src > stride_bytes {
+        return;
+    }
+    let Some(out_len) = row_dst.checked_mul(height) else {
+        return;
+    };
+    if width == 0 || height == 0 {
+        return;
+    }
+    let Some(needed_src) = (height - 1)
+        .checked_mul(stride_bytes)
+        .and_then(|off| off.checked_add(row_src))
+    else {
+        return;
+    };
+    if src.len() < needed_src {
+        return;
+    }
+    let start = dst.len();
+    dst.reserve(out_len);
+    // SAFETY: Bounds checked above; `reserve(out_len)` guarantees writable
+    // capacity; every byte in `start..start + out_len` is initialized row by row.
+    unsafe {
+        let src_ptr = src.as_ptr();
+        let mut dst_ptr = dst.as_mut_ptr().add(start);
+        for row in 0..height {
+            video_simd::drop_alpha(src_ptr.add(row * stride_bytes), dst_ptr, width);
+            dst_ptr = dst_ptr.add(row_dst);
+        }
+        dst.set_len(start + out_len);
+    }
+}
+
+/// Single-pass strided BGRA -> RGB conversion: reserves once and converts
+/// `height` rows of `width` pixels from rows spaced by `stride_bytes`.
+/// Leaves `dst` untouched if the input slice is shorter than required.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
+pub(crate) fn bgra_to_rgb_strided_into(
+    src: &[u8],
+    stride_bytes: usize,
+    width: usize,
+    height: usize,
+    dst: &mut Vec<u8>,
+) {
+    let Some(row_src) = width.checked_mul(4) else {
+        return;
+    };
+    let Some(row_dst) = width.checked_mul(3) else {
+        return;
+    };
+    if row_src > stride_bytes {
+        return;
+    }
+    let Some(out_len) = row_dst.checked_mul(height) else {
+        return;
+    };
+    if width == 0 || height == 0 {
+        return;
+    }
+    let Some(needed_src) = (height - 1)
+        .checked_mul(stride_bytes)
+        .and_then(|off| off.checked_add(row_src))
+    else {
+        return;
+    };
+    if src.len() < needed_src {
+        return;
+    }
+    let start = dst.len();
+    dst.reserve(out_len);
+    // SAFETY: Bounds checked above; `reserve(out_len)` guarantees writable
+    // capacity; every byte in `start..start + out_len` is initialized row by row.
+    unsafe {
+        let src_ptr = src.as_ptr();
+        let mut dst_ptr = dst.as_mut_ptr().add(start);
+        for row in 0..height {
+            video_simd::bgra_to_rgb(src_ptr.add(row * stride_bytes), dst_ptr, width);
+            dst_ptr = dst_ptr.add(row_dst);
+        }
+        dst.set_len(start + out_len);
+    }
+}
+
+/// Single-pass rectangle crop + BGRx -> BGRA conversion.
+/// Avoids converting the entire full-screen frame when only a sub-rectangle is
+/// kept. Leaves `dst` untouched if the rectangle exceeds `src`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
+pub(crate) fn bgrx_to_bgra_rect_into(
+    src: &[u8],
+    src_stride_bytes: usize,
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+    dst: &mut Vec<u8>,
+) {
+    let Some(x_bytes) = x.checked_mul(4) else {
+        return;
+    };
+    let Some(row_bytes) = width.checked_mul(4) else {
+        return;
+    };
+    let Some(row_end) = x_bytes.checked_add(row_bytes) else {
+        return;
+    };
+    if row_end > src_stride_bytes {
+        return;
+    }
+    if width == 0 || height == 0 {
+        return;
+    }
+    let Some(out_len) = row_bytes.checked_mul(height) else {
+        return;
+    };
+    let Some(last_row_off) = y
+        .checked_add(height - 1)
+        .and_then(|r| r.checked_mul(src_stride_bytes))
+    else {
+        return;
+    };
+    let Some(needed_src) = last_row_off.checked_add(row_end) else {
+        return;
+    };
+    if src.len() < needed_src {
+        return;
+    }
+
+    let start = dst.len();
+    dst.reserve(out_len);
+    // SAFETY: Bounds checked above; `reserve(out_len)` guarantees writable
+    // capacity; every byte in `start..start + out_len` is initialized row by row.
+    unsafe {
+        let mut src_ptr = src.as_ptr().add(y * src_stride_bytes + x_bytes);
+        let mut dst_ptr = dst.as_mut_ptr().add(start);
+        for _ in 0..height {
+            video_simd::bgrx_to_bgra(src_ptr, dst_ptr, width);
+            src_ptr = src_ptr.add(src_stride_bytes);
+            dst_ptr = dst_ptr.add(row_bytes);
+        }
+        dst.set_len(start + out_len);
+    }
+}
+
+/// In-place rectangle crop + BGRx -> BGRA conversion inside `buf`.
+///
+/// Compacts rows forward from `(x, y)` to index `0` and converts each row to
+/// BGRA. Uses the fused SIMD path whenever source and destination rows are
+/// identical or disjoint, falling back to `copy_within` + in-place SIMD when
+/// they overlap. Returns `Some(out_len)` on success or `None` if the rectangle
+/// exceeds `buf`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
+pub(crate) fn bgrx_to_bgra_rect_in_place(
+    buf: &mut [u8],
+    src_stride_bytes: usize,
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+) -> Option<usize> {
+    let x_bytes = x.checked_mul(4)?;
+    let row_bytes = width.checked_mul(4)?;
+    let row_end = x_bytes.checked_add(row_bytes)?;
+    if row_end > src_stride_bytes || width == 0 || height == 0 {
+        return None;
+    }
+    let out_len = row_bytes.checked_mul(height)?;
+    let last_row_off = y
+        .checked_add(height - 1)
+        .and_then(|r| r.checked_mul(src_stride_bytes))?;
+    let needed_src = last_row_off.checked_add(row_end)?;
+    if buf.len() < needed_src {
+        return None;
+    }
+
+    for r in 0..height {
+        let src_off = (y + r) * src_stride_bytes + x_bytes;
+        let dst_off = r * row_bytes;
+        // Since `row_bytes <= src_stride_bytes`, `dst_off <= src_off` always holds.
+        if dst_off == src_off || dst_off + row_bytes <= src_off {
+            // SAFETY: Bounds checked above; `src` and `dst` row ranges are either
+            // identical or disjoint, matching `bgrx_to_bgra`'s contract.
+            unsafe {
+                let base = buf.as_mut_ptr();
+                video_simd::bgrx_to_bgra(base.add(src_off), base.add(dst_off), width);
+            }
+        } else {
+            buf.copy_within(src_off..src_off + row_bytes, dst_off);
+            // SAFETY: `dst_off..dst_off + row_bytes` is in-bounds and converted in-place.
+            unsafe {
+                let dst_ptr = buf.as_mut_ptr().add(dst_off);
+                video_simd::bgrx_to_bgra(dst_ptr, dst_ptr, width);
+            }
+        }
+    }
+    Some(out_len)
+}
+
+/// Copy `height` rows of `row_len` bytes spaced by `stride_bytes` into `dst`.
+/// Handles arbitrary byte strides (including strides not divisible by 4).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
+pub(crate) fn crop_stride_rows_into(
+    src: &[u8],
+    stride_bytes: usize,
+    row_len: usize,
+    height: usize,
+    dst: &mut Vec<u8>,
+) {
+    if row_len > stride_bytes || row_len == 0 || height == 0 {
+        return;
+    }
+    let Some(out_len) = row_len.checked_mul(height) else {
+        return;
+    };
+    let Some(needed_src) = (height - 1)
+        .checked_mul(stride_bytes)
+        .and_then(|off| off.checked_add(row_len))
+    else {
+        return;
+    };
+    if src.len() < needed_src {
+        return;
+    }
+    dst.reserve(out_len);
+    if row_len == stride_bytes {
+        dst.extend_from_slice(&src[..out_len]);
+        return;
+    }
+    // SAFETY: Bounds checked above; `reserve(out_len)` guarantees writable
+    // capacity; `src` and `dst` are disjoint; every byte is initialized.
+    unsafe {
+        let mut src_ptr = src.as_ptr();
+        let mut dst_ptr = dst.as_mut_ptr().add(dst.len());
+        for _ in 0..height {
+            std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, row_len);
+            src_ptr = src_ptr.add(stride_bytes);
+            dst_ptr = dst_ptr.add(row_len);
+        }
+        dst.set_len(dst.len() + out_len);
+    }
 }
 
 /// Append the first `width` columns of each of the first `height` rows of a
 /// `cur_width`-wide, 4-bytes-per-pixel buffer to `dst`.
-///
-/// Row-wise `copy_from_slice` replaces the previous byte-at-a-time walk that
-/// computed `i % (cur_width * 4)` plus a bounds check for every byte: that is
-/// `height` memcpys per frame instead of ~8.3M modulo/branch pairs.
 ///
 /// A buffer whose length disagrees with `cur_width * height * 4` is not the
 /// layout the caller claims, so `dst` is left untouched and the caller keeps its
 /// original buffer (the behaviour of the old `get_cropped_data`). `width` is
 /// clamped to `cur_width`: cropping cannot invent columns that are not in the
 /// source row.
+#[cfg(test)]
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn crop_rows_into(
     src: &[u8],
@@ -291,6 +606,9 @@ pub(crate) fn crop_rows_into(
     }
 
     let copy = width.min(cur_width) * 4;
+    if copy == 0 || height == 0 {
+        return;
+    }
     dst.reserve(copy * height);
 
     if copy == src_stride {
@@ -300,28 +618,40 @@ pub(crate) fn crop_rows_into(
         return;
     }
 
-    for row in src.chunks_exact(src_stride).take(height) {
-        dst.extend_from_slice(&row[..copy]);
+    // SAFETY: `src.len() == src_stride * height`, `copy < src_stride`, and
+    // `dst.reserve(copy * height)` guarantees writable capacity.
+    unsafe {
+        let mut src_ptr = src.as_ptr();
+        let mut dst_ptr = dst.as_mut_ptr().add(dst.len());
+        for _ in 0..height {
+            std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, copy);
+            src_ptr = src_ptr.add(src_stride);
+            dst_ptr = dst_ptr.add(copy);
+        }
+        dst.set_len(dst.len() + copy * height);
     }
 }
 
 // ---------------------------------------------------------------------------
-// Public `Vec`-in/`Vec`-out API. These keep their signatures; they only size the
-// output and delegate, so there is exactly one implementation to keep correct.
+// Public `Vec`-in/`Vec`-out API. All signatures stay unchanged.
+//
+// Because these functions take ownership of `frame_data`, they convert or crop
+// in-place whenever possible to eliminate full-frame allocations, page faults,
+// and extra memory bandwidth.
 // ---------------------------------------------------------------------------
 
 /// Convert BGRA to BGR by dropping the alpha byte.
-pub fn remove_alpha_channel(frame_data: Vec<u8>) -> Vec<u8> {
-    let mut data: Vec<u8> = Vec::with_capacity(frame_data.len() / 4 * 3);
-    drop_alpha_into(&frame_data, &mut data);
-    data
+pub fn remove_alpha_channel(mut frame_data: Vec<u8>) -> Vec<u8> {
+    let out_len = drop_alpha_in_place(&mut frame_data);
+    frame_data.truncate(out_len);
+    frame_data
 }
 
 /// Convert BGRA to RGB (channel order flipped, alpha dropped).
-pub fn convert_bgra_to_rgb(frame_data: Vec<u8>) -> Vec<u8> {
-    let mut data: Vec<u8> = Vec::with_capacity(frame_data.len() / 4 * 3);
-    bgra_to_rgb_into(&frame_data, &mut data);
-    data
+pub fn convert_bgra_to_rgb(mut frame_data: Vec<u8>) -> Vec<u8> {
+    let out_len = bgra_to_rgb_in_place(&mut frame_data);
+    frame_data.truncate(out_len);
+    frame_data
 }
 
 /// Convert tightly-packed RGBx bytes to opaque BGRA.
@@ -330,31 +660,53 @@ pub fn convert_bgra_to_rgb(frame_data: Vec<u8>) -> Vec<u8> {
 /// others RGB/XBGR) while consumers ask for one layout. These four converters
 /// normalise to BGRA at the engine boundary, so downstream code never branches
 /// on the compositor. Alpha is always opaque: screen pixels have no translucency.
-pub fn convert_rgbx_to_bgra(frame_data: Vec<u8>) -> Vec<u8> {
-    let mut data: Vec<u8> = Vec::with_capacity(frame_data.len());
-    rgbx_to_bgra_into(&frame_data, &mut data);
-    data
+pub fn convert_rgbx_to_bgra(mut frame_data: Vec<u8>) -> Vec<u8> {
+    let out_len = rgbx_to_bgra_in_place(&mut frame_data);
+    frame_data.truncate(out_len);
+    frame_data
 }
 
 /// Convert tightly-packed RGB bytes to opaque BGRA.
-pub fn convert_rgb_to_bgra(frame_data: Vec<u8>) -> Vec<u8> {
-    let mut data: Vec<u8> = Vec::with_capacity(frame_data.len() / 3 * 4);
-    rgb_to_bgra_into(&frame_data, &mut data);
-    data
+pub fn convert_rgb_to_bgra(mut frame_data: Vec<u8>) -> Vec<u8> {
+    let pixels = frame_data.len() / 3;
+    if pixels == 0 {
+        frame_data.clear();
+        return frame_data;
+    }
+    let out_len = pixels * 4;
+    if frame_data.capacity() >= out_len {
+        // SAFETY: `frame_data` has readable bytes for `pixels * 3 <= frame_data.len()`
+        // and writable capacity for `out_len = pixels * 4`. The backwards pass loads
+        // each chunk before storing, so unread source bytes are never overwritten.
+        unsafe {
+            video_simd::rgb_to_bgra_backward(frame_data.as_mut_ptr(), pixels);
+            frame_data.set_len(out_len);
+        }
+        return frame_data;
+    }
+    let mut out = Vec::with_capacity(out_len);
+    // SAFETY: `out` has capacity `out_len = pixels * 4`; `frame_data` and `out`
+    // are disjoint; forward SIMD maximizes hardware prefetcher throughput and
+    // avoids a realloc copy on platforms without `mremap`.
+    unsafe {
+        video_simd::rgb_to_bgra(frame_data.as_ptr(), out.as_mut_ptr(), pixels);
+        out.set_len(out_len);
+    }
+    out
 }
 
 /// Convert tightly-packed XBGR bytes to opaque BGRA.
-pub fn convert_xbgr_to_bgra(frame_data: Vec<u8>) -> Vec<u8> {
-    let mut data: Vec<u8> = Vec::with_capacity(frame_data.len());
-    xbgr_to_bgra_into(&frame_data, &mut data);
-    data
+pub fn convert_xbgr_to_bgra(mut frame_data: Vec<u8>) -> Vec<u8> {
+    let out_len = xbgr_to_bgra_in_place(&mut frame_data);
+    frame_data.truncate(out_len);
+    frame_data
 }
 
 /// Convert tightly-packed BGRx bytes to opaque BGRA.
-pub fn convert_bgrx_to_bgra(frame_data: Vec<u8>) -> Vec<u8> {
-    let mut data: Vec<u8> = Vec::with_capacity(frame_data.len());
-    bgrx_to_bgra_into(&frame_data, &mut data);
-    data
+pub fn convert_bgrx_to_bgra(mut frame_data: Vec<u8>) -> Vec<u8> {
+    let out_len = bgrx_to_bgra_in_place(&mut frame_data);
+    frame_data.truncate(out_len);
+    frame_data
 }
 
 /// Crop a `width`-wide window out of `cur_width`-wide rows.
@@ -363,7 +715,7 @@ pub fn convert_bgrx_to_bgra(frame_data: Vec<u8>) -> Vec<u8> {
 /// layout (`height * cur_width * 4`), as before. `width` wider than `cur_width`
 /// is clamped rather than producing a ragged buffer. A zero `cur_width` yields an
 /// empty buffer: there are no columns to copy.
-pub fn get_cropped_data(data: Vec<u8>, cur_width: i32, height: i32, width: i32) -> Vec<u8> {
+pub fn get_cropped_data(mut data: Vec<u8>, cur_width: i32, height: i32, width: i32) -> Vec<u8> {
     // Compare in i64 so a legitimate (huge) buffer length is not truncated the
     // way `as i32` would, and negative dimensions fall out as a mismatch instead
     // of wrapping into a bogus length.
@@ -379,9 +731,25 @@ pub fn get_cropped_data(data: Vec<u8>, cur_width: i32, height: i32, width: i32) 
         return data;
     };
 
-    let mut cropped_data: Vec<u8> = Vec::with_capacity(width.min(cur_width) * 4 * height);
-    crop_rows_into(&data, cur_width, width, height, &mut cropped_data);
-    cropped_data
+    let src_stride = cur_width * 4;
+    let copy = width.min(cur_width) * 4;
+
+    if copy == src_stride {
+        // Full-width crop: zero allocations and zero bytes moved.
+        return data;
+    }
+    if copy == 0 || height == 0 {
+        data.clear();
+        return data;
+    }
+
+    // Row 0 is already in place; compact rows 1..height left in-place.
+    for row in 1..height {
+        let src_start = row * src_stride;
+        data.copy_within(src_start..src_start + copy, row * copy);
+    }
+    data.truncate(copy * height);
+    data
 }
 
 #[cfg(test)]
@@ -604,6 +972,172 @@ mod tests {
         assert_eq!(get_cropped_data(image.clone(), 3, 3, 2), image);
     }
 
+    #[test]
+    fn in_place_and_wrapper_converters_handle_odd_widths_and_tails() {
+        for pixels in [
+            0usize, 1, 2, 3, 4, 5, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127,
+        ] {
+            let src4: Vec<u8> = (0..pixels * 4 + 3)
+                .map(|i| (i.wrapping_mul(17) % 251) as u8)
+                .collect();
+            let src3: Vec<u8> = (0..pixels * 3 + 2)
+                .map(|i| (i.wrapping_mul(23) % 251) as u8)
+                .collect();
+
+            let mut buf = src4.clone();
+            let n = rgbx_to_bgra_in_place(&mut buf);
+            assert_eq!(n, pixels * 4);
+            assert_eq!(convert_rgbx_to_bgra(src4.clone()), buf[..n]);
+
+            let mut buf = src4.clone();
+            let n = xbgr_to_bgra_in_place(&mut buf);
+            assert_eq!(n, pixels * 4);
+            assert_eq!(convert_xbgr_to_bgra(src4.clone()), buf[..n]);
+
+            let mut buf = src4.clone();
+            let n = bgrx_to_bgra_in_place(&mut buf);
+            assert_eq!(n, pixels * 4);
+            assert_eq!(convert_bgrx_to_bgra(src4.clone()), buf[..n]);
+
+            let mut buf = src4.clone();
+            let n = drop_alpha_in_place(&mut buf);
+            assert_eq!(n, pixels * 3);
+            assert_eq!(remove_alpha_channel(src4.clone()), buf[..n]);
+
+            let mut buf = src4.clone();
+            let n = bgra_to_rgb_in_place(&mut buf);
+            assert_eq!(n, pixels * 3);
+            assert_eq!(convert_bgra_to_rgb(src4.clone()), buf[..n]);
+
+            let mut out = Vec::new();
+            rgb_to_bgra_into(&src3, &mut out);
+            assert_eq!(convert_rgb_to_bgra(src3.clone()), out);
+
+            let mut prealloc = Vec::with_capacity((src3.len() / 3) * 4);
+            prealloc.extend_from_slice(&src3);
+            assert_eq!(convert_rgb_to_bgra(prealloc), out);
+        }
+    }
+
+    #[test]
+    fn strided_converters_handle_padding_non_multiple_of_4_and_bounds() {
+        for &(w, h, stride) in &[
+            (1usize, 1usize, 4usize),
+            (1, 1, 7),
+            (1, 3, 5),
+            (7, 5, 31),
+            (17, 4, 73),
+            (33, 3, 132),
+            (33, 3, 135),
+        ] {
+            let needed = (h - 1) * stride + w * 4;
+            let src: Vec<u8> = (0..needed + 11)
+                .map(|i| (i.wrapping_mul(19) % 253) as u8)
+                .collect();
+
+            let mut expected_bgr = vec![0xee];
+            let mut expected_rgb = vec![0xee];
+            let mut expected_raw = vec![0xee];
+            for row in 0..h {
+                let row_slice = &src[row * stride..row * stride + w * 4];
+                for px in row_slice.chunks_exact(4) {
+                    expected_bgr.extend_from_slice(&[px[0], px[1], px[2]]);
+                    expected_rgb.extend_from_slice(&[px[2], px[1], px[0]]);
+                }
+                expected_raw.extend_from_slice(row_slice);
+            }
+
+            let mut bgr = vec![0xee];
+            drop_alpha_strided_into(&src, stride, w, h, &mut bgr);
+            assert_eq!(
+                bgr, expected_bgr,
+                "drop_alpha_strided ({w}x{h}, stride={stride})"
+            );
+
+            let mut rgb = vec![0xee];
+            bgra_to_rgb_strided_into(&src, stride, w, h, &mut rgb);
+            assert_eq!(
+                rgb, expected_rgb,
+                "bgra_to_rgb_strided ({w}x{h}, stride={stride})"
+            );
+
+            let mut raw = vec![0xee];
+            crop_stride_rows_into(&src, stride, w * 4, h, &mut raw);
+            assert_eq!(
+                raw, expected_raw,
+                "crop_stride_rows ({w}x{h}, stride={stride})"
+            );
+
+            // Too-short source leaves dst untouched.
+            let mut untouched = vec![0x42];
+            drop_alpha_strided_into(&src[..needed - 1], stride, w, h, &mut untouched);
+            bgra_to_rgb_strided_into(&src[..needed - 1], stride, w, h, &mut untouched);
+            crop_stride_rows_into(&src[..needed - 1], stride, w * 4, h, &mut untouched);
+            assert_eq!(untouched, vec![0x42]);
+        }
+    }
+
+    #[test]
+    fn bgrx_to_bgra_rect_into_matches_crop_and_convert() {
+        let full_w = 37usize;
+        let full_h = 19usize;
+        let stride = (full_w + 5) * 4;
+        let src: Vec<u8> = (0..stride * full_h)
+            .map(|i| (i.wrapping_mul(31) % 251) as u8)
+            .collect();
+
+        for &(x, y, w, h) in &[
+            (0, 0, 1, 1),
+            (0, 0, full_w, full_h),
+            (3, 2, 17, 11),
+            (full_w - 1, full_h - 1, 1, 1),
+            (1, 0, 33, 5),
+        ] {
+            let mut expected = vec![0xaa];
+            for row in y..y + h {
+                for col in x..x + w {
+                    let off = row * stride + col * 4;
+                    expected.extend_from_slice(&[src[off], src[off + 1], src[off + 2], 255]);
+                }
+            }
+            let mut got = vec![0xaa];
+            bgrx_to_bgra_rect_into(&src, stride, x, y, w, h, &mut got);
+            assert_eq!(got, expected, "rect ({x},{y},{w},{h})");
+        }
+
+        // Empty and out-of-bounds rects leave dst untouched.
+        let mut untouched = vec![0x77];
+        bgrx_to_bgra_rect_into(&src, stride, 0, 0, 0, 5, &mut untouched);
+        bgrx_to_bgra_rect_into(&src, stride, 0, 0, 5, 0, &mut untouched);
+        bgrx_to_bgra_rect_into(&src, stride, 30, 0, 15, 5, &mut untouched);
+        bgrx_to_bgra_rect_into(&src, stride, 0, 15, 5, 10, &mut untouched);
+        assert_eq!(untouched, vec![0x77]);
+    }
+
+    #[test]
+    fn get_cropped_data_handles_empty_1px_and_odd_widths() {
+        assert_eq!(get_cropped_data(vec![], 0, 0, 0), Vec::<u8>::new());
+        assert_eq!(get_cropped_data(vec![], 0, 5, 0), Vec::<u8>::new());
+        assert_eq!(
+            get_cropped_data(vec![1, 2, 3, 4], 1, 1, 1),
+            vec![1, 2, 3, 4]
+        );
+        assert_eq!(
+            get_cropped_data(vec![1, 2, 3, 4], 1, 1, 0),
+            Vec::<u8>::new()
+        );
+
+        let w = 19usize;
+        let h = 7usize;
+        let crop_w = 11usize;
+        let src: Vec<u8> = (0..w * h * 4).map(|i| (i % 251) as u8).collect();
+        let expected = old_get_cropped_data(&src, w, h, crop_w);
+        assert_eq!(
+            get_cropped_data(src, w as i32, h as i32, crop_w as i32),
+            expected
+        );
+    }
+
     // -----------------------------------------------------------------------
     // Timing report. `cargo test -- --ignored --nocapture`
     //
@@ -812,5 +1346,97 @@ mod tests {
             drop_alpha_into(&source, &mut rgb_buf);
             digest(&rgb_buf)
         });
+    }
+
+    #[test]
+    #[ignore = "timing"]
+    fn internal_timing_report() {
+        const WIDTH: usize = 1920;
+        const HEIGHT: usize = 1080;
+        const ITERS: u32 = 60;
+        let bgra_src: Vec<u8> = (0..WIDTH * HEIGHT * 4)
+            .map(|i| (i.wrapping_mul(7) % 251) as u8)
+            .collect();
+        let rgb_src: Vec<u8> = (0..WIDTH * HEIGHT * 3)
+            .map(|i| (i.wrapping_mul(11) % 251) as u8)
+            .collect();
+        let stride_px = WIDTH + 64;
+        let strided_src: Vec<u8> = (0..stride_px * HEIGHT * 4)
+            .map(|i| (i.wrapping_mul(13) % 251) as u8)
+            .collect();
+
+        let bpp4 = bgra_src.len() * 2;
+        let bpp3_to_4 = rgb_src.len() + bgra_src.len();
+        let bpp4_to_3 = bgra_src.len() + rgb_src.len();
+
+        println!("\n=== Internal *_into kernels (reused buf), {WIDTH}x{HEIGHT} ===");
+        let mut out4 = Vec::with_capacity(bgra_src.len());
+        let mut out3 = Vec::with_capacity(rgb_src.len());
+
+        bench("rgbx_to_bgra_into (reused)", bpp4, ITERS, || {
+            out4.clear();
+            rgbx_to_bgra_into(&bgra_src, &mut out4);
+            digest(&out4)
+        });
+        bench("rgb_to_bgra_into (reused)", bpp3_to_4, ITERS, || {
+            out4.clear();
+            rgb_to_bgra_into(&rgb_src, &mut out4);
+            digest(&out4)
+        });
+        bench("xbgr_to_bgra_into (reused)", bpp4, ITERS, || {
+            out4.clear();
+            xbgr_to_bgra_into(&bgra_src, &mut out4);
+            digest(&out4)
+        });
+        bench("bgrx_to_bgra_into (reused)", bpp4, ITERS, || {
+            out4.clear();
+            bgrx_to_bgra_into(&bgra_src, &mut out4);
+            digest(&out4)
+        });
+        bench("bgra_to_rgb_into (reused)", bpp4_to_3, ITERS, || {
+            out3.clear();
+            bgra_to_rgb_into(&bgra_src, &mut out3);
+            digest(&out3)
+        });
+        bench("drop_alpha_into (reused)", bpp4_to_3, ITERS, || {
+            out3.clear();
+            drop_alpha_into(&bgra_src, &mut out3);
+            digest(&out3)
+        });
+        bench("crop_rows_into padded (reused)", bpp4, ITERS, || {
+            out4.clear();
+            crop_rows_into(&strided_src, stride_px, WIDTH, HEIGHT, &mut out4);
+            digest(&out4)
+        });
+        bench(
+            "bgra_to_rgb strided rows (mac path)",
+            bpp4_to_3,
+            ITERS,
+            || {
+                out3.clear();
+                let row_len = WIDTH * 4;
+                let stride = stride_px * 4;
+                for r in 0..HEIGHT {
+                    let row = &strided_src[r * stride..r * stride + row_len];
+                    bgra_to_rgb_into(row, &mut out3);
+                }
+                digest(&out3)
+            },
+        );
+        bench(
+            "drop_alpha strided rows (mac path)",
+            bpp4_to_3,
+            ITERS,
+            || {
+                out3.clear();
+                let row_len = WIDTH * 4;
+                let stride = stride_px * 4;
+                for r in 0..HEIGHT {
+                    let row = &strided_src[r * stride..r * stride + row_len];
+                    drop_alpha_into(row, &mut out3);
+                }
+                digest(&out3)
+            },
+        );
     }
 }

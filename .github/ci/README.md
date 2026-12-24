@@ -17,7 +17,8 @@ The Rust libraries' Linux jobs build x86_64/ARM64 Linux and **MSVC** Windows usi
 the Docker image. It no longer installs Zig or an Apple SDK for these jobs.
 Native Linux runs rustfmt, Clippy, default/all-feature tests and doctests.
 Windows uses cargo-xwin/clang-cl/lld-link and the Microsoft CRT/SDK, not MinGW.
-Cross-built Linux ARM64/Windows tests are linked but not executed.
+Linux ARM64 tests run in the same job under `qemu-aarch64`. Windows tests are linked
+but not executed: this public repository has no Windows VM pool of its own.
 
 ## The macOS VMs
 

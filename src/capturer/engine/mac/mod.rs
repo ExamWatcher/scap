@@ -254,6 +254,22 @@ pub fn get_output_frame_size(options: &Options) -> [u32; 2] {
 }
 
 pub fn get_crop_area(options: &Options) -> Area {
+    if let Some(val) = options.crop_area.as_ref() {
+        let input_width = val.size.width + (val.size.width % 2.0);
+        let input_height = val.size.height + (val.size.height % 2.0);
+
+        return Area {
+            origin: Point {
+                x: val.origin.x,
+                y: val.origin.y,
+            },
+            size: Size {
+                width: input_width,
+                height: input_height,
+            },
+        };
+    }
+
     let target = options
         .target
         .clone()
@@ -261,31 +277,13 @@ pub fn get_crop_area(options: &Options) -> Area {
 
     let (width, height) = targets::get_target_dimensions(&target);
 
-    options
-        .crop_area
-        .as_ref()
-        .map(|val| {
-            let input_width = val.size.width + (val.size.width % 2.0);
-            let input_height = val.size.height + (val.size.height % 2.0);
-
-            Area {
-                origin: Point {
-                    x: val.origin.x,
-                    y: val.origin.y,
-                },
-                size: Size {
-                    width: input_width,
-                    height: input_height,
-                },
-            }
-        })
-        .unwrap_or_else(|| Area {
-            origin: Point { x: 0.0, y: 0.0 },
-            size: Size {
-                width: width as f64,
-                height: height as f64,
-            },
-        })
+    Area {
+        origin: Point { x: 0.0, y: 0.0 },
+        size: Size {
+            width: width as f64,
+            height: height as f64,
+        },
+    }
 }
 
 /// `mach_timebase_info` is a syscall and the ratio is fixed for the life of the
@@ -390,10 +388,16 @@ pub fn process_sample_buffer(
         }
         sc::stream::OutputType::Audio => {
             let list = sample.audio_buf_list::<2>().ok()?;
-            let mut bytes = Vec::<u8>::new();
+            let total_bytes: usize = list
+                .list()
+                .buffers
+                .iter()
+                .map(|buffer| buffer.data_bytes_size as usize)
+                .sum();
+            let mut bytes = Vec::<u8>::with_capacity(total_bytes);
 
             for buffer in list.list().buffers {
-                bytes.extend(unsafe {
+                bytes.extend_from_slice(unsafe {
                     std::slice::from_raw_parts(buffer.data, buffer.data_bytes_size as usize)
                 });
             }

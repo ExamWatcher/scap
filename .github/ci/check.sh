@@ -39,6 +39,7 @@ if [[ "$mode" == native ]]; then
 fi
 
 features=(--all-features)
+run_tests=false
 case "$mode" in
     x86_64-pc-windows-msvc|aarch64-pc-windows-msvc)
         # cargo-xwin downloads the Microsoft CRT/Windows SDK and uses clang-cl
@@ -55,6 +56,9 @@ case "$mode" in
         export PKG_CONFIG_SYSROOT_DIR=/
         export PKG_CONFIG_LIBDIR=/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig
         export BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_gnu='--target=aarch64-linux-gnu -I/usr/aarch64-linux-gnu/include'
+        # The host is x86-64, so these tests run under user-mode emulation.
+        export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER=qemu-aarch64
+        run_tests=true
         build=(cargo build)
         ;;
     x86_64-unknown-linux-gnu)
@@ -65,6 +69,14 @@ case "$mode" in
 esac
 
 # --all-targets links test harnesses/examples/binaries as well as building the
-# library. Cross-built tests must NOT be executed on the Linux x86_64 host.
+# library. Only ARM64 Linux tests also run here: x86-64 Linux tests run in the
+# native job, and Windows tests in the Windows VM (check-windows.sh).
 "${build[@]}" "${locked[@]}" --target "$mode" --all-targets
 "${build[@]}" "${locked[@]}" --target "$mode" --all-targets "${features[@]}"
+
+if [[ "$run_tests" == true ]]; then
+    # No benches: their timings mean nothing under emulation.
+    cargo test "${locked[@]}" --target "$mode" --lib --bins --tests --examples
+    cargo test "${locked[@]}" --target "$mode" --lib --bins --tests --examples "${features[@]}"
+    cargo test "${locked[@]}" --target "$mode" --doc "${features[@]}"
+fi
