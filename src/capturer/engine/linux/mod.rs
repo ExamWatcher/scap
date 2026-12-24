@@ -22,9 +22,7 @@ use pw::{
             video::VideoFormat,
         },
         pod::{Pod, Property},
-        sys::{
-            SPA_META_Header, SPA_PARAM_META_size, SPA_PARAM_META_type, spa_buffer, spa_meta_header,
-        },
+        sys::{SPA_META_Header, SPA_PARAM_META_size, SPA_PARAM_META_type, spa_buffer},
         utils::{Direction, SpaTypes},
     },
     stream::{Stream, StreamState},
@@ -245,10 +243,11 @@ fn offered_video_formats() -> pw::spa::pod::Value {
     )))
 }
 
-#[derive(Clone)]
 struct ListenerUserData {
     /// Hand-off to the conversion worker; bounded, never blocked on.
     pub raw_tx: SyncSender<RawFrame>,
+    /// Recycled 3bpp RGB raw buffers returned from `conversion_worker`.
+    pub recycle_rx: Receiver<Vec<u8>>,
     pub format: spa::param::video::VideoInfoRaw,
     pub state: Arc<State>,
 }
@@ -293,29 +292,6 @@ fn on_state_changed(state: &State, new: StreamState) {
     }
 }
 
-unsafe fn get_timestamp(buffer: *mut spa_buffer) -> i64 {
-    // SAFETY: caller guarantees `buffer` points to a valid `spa_buffer`
-    // (it comes from `stream.dequeue_raw_buffer()` in `process_callback`).
-    unsafe {
-        let n_metas = (*buffer).n_metas;
-        if n_metas > 0 {
-            let mut meta_ptr = (*buffer).metas;
-            let metas_end = (*buffer).metas.wrapping_add(n_metas as usize);
-            while meta_ptr != metas_end {
-                if (*meta_ptr).type_ == SPA_META_Header {
-                    let meta_header: &mut spa_meta_header =
-                        &mut *((*meta_ptr).data as *mut spa_meta_header);
-                    return meta_header.pts;
-                }
-                meta_ptr = meta_ptr.wrapping_add(1);
-            }
-            0
-        } else {
-            0
-        }
-    }
-}
-
 /// Bytes needed for one tightly packed frame in `format`, plus the size of the
 /// BGRA frame we will hand downstream.
 ///
@@ -348,40 +324,48 @@ struct RawFrame {
     display_time: SystemTime,
 }
 
-/// Convert one copied raw frame to BGRA: one allocation, one pass.
+/// Convert one copied raw frame to BGRA.
 ///
-/// `process_callback` already validated the source length against the layout,
-/// so the output capacity is known up front and the `*_into` helpers append
-/// without ever reallocating. `BGRA` is passed straight through: the copy out of
-/// the mapped buffer is the only copy that frame needs.
+/// For 4bpp formats (`BGRA`, `RGBx`, `BGRx`, `xBGR`), conversion runs in-place
+/// inside `raw.data` with zero extra allocation. For 3bpp `RGB`, forward SIMD
+/// fills a new `Vec` and the source buffer is optionally returned to
+/// `recycle_tx` so the PipeWire loop thread avoids repeated 6+ MB allocations.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
-fn convert_to_bgra(raw: RawFrame) -> Option<Vec<u8>> {
+fn convert_to_bgra_with_pool(
+    raw: RawFrame,
+    recycle_tx: Option<&SyncSender<Vec<u8>>>,
+) -> Option<Vec<u8>> {
     let (_, out_len) = layout_lengths(raw.format, raw.width, raw.height)?;
-    let RawFrame { data, format, .. } = raw;
+    let RawFrame {
+        mut data, format, ..
+    } = raw;
     let bgra = match format {
         // Identity: the compositor served exactly what `VideoFrame::BGRA`
         // wants, so the mandatory copy becomes the result and a whole
         // full-frame pass disappears.
         VideoFormat::BGRA => data,
         VideoFormat::RGBx => {
-            let mut out = Vec::with_capacity(out_len);
-            crate::frame::rgbx_to_bgra_into(&data, &mut out);
-            out
+            let n = crate::frame::rgbx_to_bgra_in_place(&mut data);
+            data.truncate(n);
+            data
         }
         VideoFormat::RGB => {
             let mut out = Vec::with_capacity(out_len);
             crate::frame::rgb_to_bgra_into(&data, &mut out);
+            if let Some(tx) = recycle_tx {
+                let _ = tx.try_send(data);
+            }
             out
         }
         VideoFormat::xBGR => {
-            let mut out = Vec::with_capacity(out_len);
-            crate::frame::xbgr_to_bgra_into(&data, &mut out);
-            out
+            let n = crate::frame::xbgr_to_bgra_in_place(&mut data);
+            data.truncate(n);
+            data
         }
         VideoFormat::BGRx => {
-            let mut out = Vec::with_capacity(out_len);
-            crate::frame::bgrx_to_bgra_into(&data, &mut out);
-            out
+            let n = crate::frame::bgrx_to_bgra_in_place(&mut data);
+            data.truncate(n);
+            data
         }
         // `layout_lengths` rejected everything else above.
         _ => return None,
@@ -391,16 +375,21 @@ fn convert_to_bgra(raw: RawFrame) -> Option<Vec<u8>> {
     (bgra.len() == out_len).then_some(bgra)
 }
 
+#[cfg(test)]
+fn convert_to_bgra(raw: RawFrame) -> Option<Vec<u8>> {
+    convert_to_bgra_with_pool(raw, None)
+}
+
 /// The conversion worker: owns all the per-pixel work and the frame send.
 ///
 /// Runs off the PipeWire loop thread so a slow conversion can never stall the
 /// loop and starve it of buffers ("Out of buffers"). Retires when `recv()`
 /// returns `Err`, i.e. once the loop thread (the only raw sender) is gone.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
-fn conversion_worker(rx: Receiver<RawFrame>, tx: FrameSender) {
+fn conversion_worker(rx: Receiver<RawFrame>, recycle_tx: SyncSender<Vec<u8>>, tx: FrameSender) {
     while let Ok(raw) = rx.recv() {
         let (width, height, display_time) = (raw.width, raw.height, raw.display_time);
-        let Some(data) = convert_to_bgra(raw) else {
+        let Some(data) = convert_to_bgra_with_pool(raw, Some(&recycle_tx)) else {
             eprintln!("frame format/size mismatch; dropping frame");
             continue;
         };
@@ -436,7 +425,8 @@ fn conversion_worker(rx: Receiver<RawFrame>, tx: FrameSender) {
 /// `n_datas > 0`) is valid, with `data` null or readable for `maxsize` bytes.
 unsafe fn copy_frame(
     buffer: *mut spa_buffer,
-    info: spa::param::video::VideoInfoRaw,
+    info: &spa::param::video::VideoInfoRaw,
+    recycle_rx: Option<&Receiver<Vec<u8>>>,
 ) -> Option<RawFrame> {
     if buffer.is_null() || unsafe { (*buffer).n_datas } < 1 {
         return None;
@@ -446,9 +436,7 @@ unsafe fn copy_frame(
     // nanosecond count since an arbitrary reference — not wall-clock.
     // display_time's SystemTime contract is wall-clock, so we use
     // SystemTime::now() here (matches what the macOS and Windows
-    // engines do today).  Relative frame ordering survives via
-    // channel-send order; sub-millisecond buffer timing is lost.
-    let _ = unsafe { get_timestamp(buffer) }; // unused until we wire pts elsewhere
+    // engines do today).
     let display_time = SystemTime::now();
 
     let size = info.size();
@@ -472,7 +460,19 @@ unsafe fn copy_frame(
         return None;
     }
 
-    let data = unsafe { std::slice::from_raw_parts(data_ptr, source_len) }.to_vec();
+    let src = unsafe { std::slice::from_raw_parts(data_ptr, source_len) };
+    let data = if format == VideoFormat::RGB {
+        match recycle_rx.and_then(|rx| rx.try_recv().ok()) {
+            Some(mut buf) => {
+                buf.clear();
+                buf.extend_from_slice(src);
+                buf
+            }
+            None => src.to_vec(),
+        }
+    } else {
+        src.to_vec()
+    };
     Some(RawFrame {
         data,
         format,
@@ -499,7 +499,13 @@ fn process_callback(stream: &Stream, user_data: &mut ListenerUserData) {
     //
     // SAFETY: `buffer` is the live buffer just dequeued, and it is only handed
     // back to the stream after the copy.
-    if let Some(raw) = unsafe { copy_frame((*buffer).buffer, user_data.format) } {
+    if let Some(raw) = unsafe {
+        copy_frame(
+            (*buffer).buffer,
+            &user_data.format,
+            Some(&user_data.recycle_rx),
+        )
+    } {
         // Same contract as the frame queue: bounded, drop-on-full, never
         // block. Blocking here would stall the PipeWire loop, exactly the
         // failure mode this split removes.
@@ -519,6 +525,7 @@ fn process_callback(stream: &Stream, user_data: &mut ListenerUserData) {
 fn pipewire_capturer(
     options: Options,
     raw_tx: SyncSender<RawFrame>,
+    recycle_rx: Receiver<Vec<u8>>,
     ready_sender: &SyncSender<bool>,
     stream_id: u32,
     state: Arc<State>,
@@ -529,6 +536,7 @@ fn pipewire_capturer(
 
     let user_data = ListenerUserData {
         raw_tx,
+        recycle_rx,
         format: Default::default(),
         state: state.clone(),
     };
@@ -710,9 +718,10 @@ impl LinuxCapturer {
         // reachable from `stop_capture`; state (engine) lives in this struct, so
         // start/stop cycles no longer share process-wide flags.
         let (raw_tx, raw_rx) = sync_channel(RAW_QUEUE_CAP);
+        let (recycle_tx, recycle_rx) = sync_channel(RAW_QUEUE_CAP + 2);
         let worker_join_handle = std::thread::Builder::new()
             .name("scap-linux-bgra".to_owned())
-            .spawn(move || conversion_worker(raw_rx, tx))
+            .spawn(move || conversion_worker(raw_rx, recycle_tx, tx))
             .map_err(|error| {
                 LinCapError::new(format!("could not spawn conversion worker: {error}"))
             })?;
@@ -724,7 +733,14 @@ impl LinuxCapturer {
         let capturer_join_handle = std::thread::Builder::new()
             .name("scap-linux-pw".to_owned())
             .spawn(move || {
-                let res = pipewire_capturer(options, raw_tx, &ready_sender, stream_id, loop_state);
+                let res = pipewire_capturer(
+                    options,
+                    raw_tx,
+                    recycle_rx,
+                    &ready_sender,
+                    stream_id,
+                    loop_state,
+                );
                 if res.is_err() {
                     ready_sender.send(false)?;
                 }
@@ -1111,8 +1127,10 @@ mod tests {
 
     fn user_data() -> ListenerUserData {
         let (raw_tx, _) = sync_channel(1);
+        let (_, recycle_rx) = sync_channel(1);
         ListenerUserData {
             raw_tx,
+            recycle_rx,
             format: Default::default(),
             state: Arc::new(State::new()),
         }
@@ -1249,7 +1267,7 @@ mod tests {
             let mut buffer: spa_buffer = std::mem::zeroed();
             buffer.n_datas = n_datas;
             buffer.datas = &mut plane;
-            copy_frame(&mut buffer, info)
+            copy_frame(&mut buffer, &info, None)
         }
     }
 
@@ -1266,11 +1284,43 @@ mod tests {
     #[test]
     fn a_buffer_that_holds_no_usable_frame_is_dropped() {
         let bgra = video_info(VideoFormat::BGRA, 2, 2);
-        assert!(unsafe { copy_frame(std::ptr::null_mut(), bgra) }.is_none());
+        assert!(unsafe { copy_frame(std::ptr::null_mut(), &bgra, None) }.is_none());
         assert!(copy_from(&mut [0; 16], 0, bgra).is_none(), "no planes");
         assert!(copy_from(&mut [0; 15], 1, bgra).is_none(), "too short");
         assert!(copy_from(&mut [0; 24], 1, bgra).is_none(), "padded rows");
         let nv12 = video_info(VideoFormat::NV12, 2, 2);
         assert!(copy_from(&mut [0; 16], 1, nv12).is_none(), "unsupported");
+    }
+
+    #[test]
+    fn rgb_raw_buffer_is_recycled_across_frames() {
+        let (recycle_tx, recycle_rx) = sync_channel(1);
+        let src = vec![10u8, 20, 30, 40, 50, 60];
+        let out =
+            convert_to_bgra_with_pool(raw(VideoFormat::RGB, 2, 1, src.clone()), Some(&recycle_tx))
+                .expect("RGB converts to BGRA");
+        assert_eq!(out, vec![30, 20, 10, 255, 60, 50, 40, 255]);
+        let recycled = recycle_rx.try_recv().expect("RGB raw buffer recycled");
+        assert_eq!(recycled.capacity(), src.len());
+        let ptr_before = recycled.as_ptr();
+        let _ = recycle_tx.try_send(recycled);
+
+        let mut next = vec![1u8, 2, 3, 4, 5, 6];
+        let frame = unsafe {
+            let mut plane: spa::sys::spa_data = std::mem::zeroed();
+            plane.data = next.as_mut_ptr().cast();
+            plane.maxsize = next.len() as u32;
+            let mut buffer: spa_buffer = std::mem::zeroed();
+            buffer.n_datas = 1;
+            buffer.datas = &mut plane;
+            copy_frame(
+                &mut buffer,
+                &video_info(VideoFormat::RGB, 2, 1),
+                Some(&recycle_rx),
+            )
+        }
+        .expect("recycled buffer reused");
+        assert_eq!(frame.data, next);
+        assert_eq!(frame.data.as_ptr(), ptr_before);
     }
 }

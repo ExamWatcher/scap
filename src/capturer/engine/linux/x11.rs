@@ -5,8 +5,9 @@
 //!
 //! - **Monitor / whole root**: `GetImage` on the root window at the RandR
 //!   monitor's rectangle. `ZPixmap` at 32 bits-per-pixel is laid out `B,G,R,X`,
-//!   which is byte-for-byte the input of [`bgrx_to_bgra_into`], so one pass
-//!   converts a frame and a second (row-wise) pass crops it.
+//!   which is byte-for-byte the input of [`bgrx_to_bgra_in_place`], so uncropped
+//!   frames convert in-place with zero extra allocation and cropped frames run a
+//!   single-pass [`bgrx_to_bgra_rect_into`] over only the kept rectangle.
 //! - **Window**: Composite. A redirected window keeps its real contents in an
 //!   off-screen pixmap even when it is obscured, minimised or partly
 //!   off-screen; `NameWindowPixmap` + `GetImage` reads that pixmap. When
@@ -69,7 +70,7 @@ use x11rb::{
 
 use crate::{
     capturer::{Area, FrameSender, Options},
-    frame::{BGRAFrame, Frame, VideoFrame, bgrx_to_bgra_into, crop_rows_into},
+    frame::{BGRAFrame, Frame, VideoFrame, bgrx_to_bgra_in_place, bgrx_to_bgra_rect_into},
 };
 
 use super::error::LinCapError;
@@ -317,19 +318,13 @@ fn capture_loop(
     // simply disables this path.
     let mut grabber = X11Grabber::new(conn, grab);
 
-    let mut scratch = Vec::new();
     let mut warnings = Warnings::default();
     // Absolute deadline, not `sleep(interval)`: a slow grab must not add up to a
     // drifting frame rate. The first iteration has no wait at all.
     let mut next = Instant::now();
 
     while !stop.load(Ordering::Relaxed) {
-        match grab_frame(
-            &mut grabber,
-            crop_area.as_ref(),
-            &mut scratch,
-            &mut warnings,
-        ) {
+        match grab_frame(&mut grabber, crop_area.as_ref(), &mut warnings) {
             Ok(Some(encoded)) => {
                 let frame = Frame::Video(VideoFrame::BGRA(BGRAFrame {
                     display_time: SystemTime::now(),
@@ -679,7 +674,6 @@ impl X11Grabber {
 fn grab_frame(
     grabber: &mut X11Grabber,
     crop_area: Option<&Area>,
-    scratch: &mut Vec<u8>,
     warnings: &mut Warnings,
 ) -> Result<Option<EncodedFrame>, String> {
     let reply = match grabber.snapshot() {
@@ -722,7 +716,7 @@ fn grab_frame(
         return Ok(None);
     }
 
-    match encode_bgra(&reply.data[..expected], width, height, crop_area, scratch) {
+    match encode_bgra_owned(reply.data, width, height, crop_area) {
         Some(frame) => Ok(Some(frame)),
         None => {
             if !warnings.layout {
@@ -806,75 +800,53 @@ fn composite_available(conn: &RustConnection, window: Window) -> bool {
     }
 }
 
-/// Convert the packed X11 pixels to BGRA and apply `crop_area`.
+/// Convert owned packed X11 pixels to BGRA and apply `crop_area`.
 ///
 /// `source` must already be validated as tightly packed 32-bpp `B,G,R,X` with
-/// exactly `width * height * 4` bytes.
-fn encode_bgra(
-    source: &[u8],
+/// at least `width * height * 4` bytes. Uncropped frames (or crops outside /
+/// covering the full frame) are converted in-place with zero extra allocation;
+/// sub-rectangle crops convert only the kept pixels in a single pass.
+fn encode_bgra_owned(
+    mut source: Vec<u8>,
     width: usize,
     height: usize,
     crop_area: Option<&Area>,
-    scratch: &mut Vec<u8>,
 ) -> Option<EncodedFrame> {
     let full_len = width.checked_mul(height)?.checked_mul(4)?;
     if source.len() < full_len {
         return None;
     }
-    let source = &source[..full_len];
 
     let Some((x, y, crop_width, crop_height)) =
         crop_area.and_then(|area| crop_rect(area, width, height))
     else {
-        // No crop, or a crop that names nothing inside the frame: deliver the
-        // whole frame rather than an empty one.
-        let mut data = Vec::with_capacity(full_len);
-        bgrx_to_bgra_into(source, &mut data);
+        // No crop, or a crop that names nothing inside the frame: convert
+        // in-place and hand the reply buffer straight downstream.
+        source.truncate(full_len);
+        let out_len = bgrx_to_bgra_in_place(&mut source);
+        source.truncate(out_len);
         return Some(EncodedFrame {
             width: width as i32,
             height: height as i32,
-            data,
+            data: source,
         });
     };
 
-    // `crop_rows_into` keeps a prefix of every row; it cannot start at an x
-    // offset. Converting into the reused scratch buffer first gives the row
-    // slices below the bytes they need without a second full-frame allocation
-    // on top of the output.
-    scratch.clear();
-    scratch.reserve(full_len);
-    bgrx_to_bgra_into(source, scratch);
-
-    let stride = width * 4;
-    let mut data = Vec::with_capacity(crop_width * crop_height * 4);
-    if x == 0 {
-        // The helper insists the source is exactly `stride * height`, so hand
-        // it only the rows that are kept, starting at the crop's top edge.
-        let top = y * stride;
-        crop_rows_into(
-            &scratch[top..top + stride * crop_height],
-            width,
-            crop_width,
-            crop_height,
-            &mut data,
-        );
-    } else {
-        let row_len = crop_width * 4;
-        let start = x * 4;
-        for row in scratch.chunks_exact(stride).skip(y).take(crop_height) {
-            crop_rows_into(
-                &row[start..start + row_len],
-                crop_width,
-                crop_width,
-                1,
-                &mut data,
-            );
-        }
+    if x == 0 && y == 0 && crop_width == width && crop_height == height {
+        source.truncate(full_len);
+        let out_len = bgrx_to_bgra_in_place(&mut source);
+        source.truncate(out_len);
+        return Some(EncodedFrame {
+            width: width as i32,
+            height: height as i32,
+            data: source,
+        });
     }
 
-    // A layout mismatch inside the helper makes it a silent no-op; never hand a
-    // short buffer to the consumer.
-    if data.len() != crop_width * crop_height * 4 {
+    let out_len = crop_width * crop_height * 4;
+    let mut data = Vec::with_capacity(out_len);
+    bgrx_to_bgra_rect_into(&source, width * 4, x, y, crop_width, crop_height, &mut data);
+    if data.len() != out_len {
         return None;
     }
     Some(EncodedFrame {
@@ -1177,15 +1149,27 @@ mod tests {
             source.extend_from_slice(&[index, index, index, 0]);
         }
 
-        let full = encode_bgra(&source, 4, 3, None, &mut Vec::new()).unwrap();
+        let full = encode_bgra_owned(source.clone(), 4, 3, None).unwrap();
         assert_eq!((full.width, full.height), (4, 3));
         assert_eq!(full.data.len(), 4 * 3 * 4);
         assert_eq!(&full.data[..4], &[0, 0, 0, 255]);
 
+        // Full-frame crop takes the in-place fast path and matches uncropped.
+        let whole = area(0.0, 0.0, 4.0, 3.0);
+        let full_crop = encode_bgra_owned(source.clone(), 4, 3, Some(&whole)).unwrap();
+        assert_eq!((full_crop.width, full_crop.height), (4, 3));
+        assert_eq!(full_crop.data, full.data);
+
+        // Trailing bytes beyond width*height*4 are truncated on the in-place path.
+        let mut padded_src = source.clone();
+        padded_src.extend_from_slice(&[9, 9, 9, 9]);
+        let trimmed = encode_bgra_owned(padded_src, 4, 3, None).unwrap();
+        assert_eq!(trimmed.data, full.data);
+
         // 2x1 at (0, 1): the second row, left column. A crop with x == 0 but
         // y > 0 must start at row 1, not at the top of the frame.
         let second_row = area(0.0, 1.0, 2.0, 1.0);
-        let frame = encode_bgra(&source, 4, 3, Some(&second_row), &mut Vec::new()).unwrap();
+        let frame = encode_bgra_owned(source.clone(), 4, 3, Some(&second_row)).unwrap();
         assert_eq!((frame.width, frame.height), (2, 1));
         assert_eq!(
             frame.data,
@@ -1195,19 +1179,19 @@ mod tests {
 
         // 2x1 at (2, 1): the same row, with an x offset.
         let offset = area(2.0, 1.0, 2.0, 1.0);
-        let frame = encode_bgra(&source, 4, 3, Some(&offset), &mut Vec::new()).unwrap();
+        let frame = encode_bgra_owned(source.clone(), 4, 3, Some(&offset)).unwrap();
         assert_eq!((frame.width, frame.height), (2, 1));
         assert_eq!(frame.data, [6, 6, 6, 255, 7, 7, 7, 255]);
 
         // 1x2 at (3, 1): one column, two rows.
         let column = area(3.0, 1.0, 1.0, 2.0);
-        let frame = encode_bgra(&source, 4, 3, Some(&column), &mut Vec::new()).unwrap();
+        let frame = encode_bgra_owned(source.clone(), 4, 3, Some(&column)).unwrap();
         assert_eq!((frame.width, frame.height), (1, 2));
         assert_eq!(frame.data, [7, 7, 7, 255, 11, 11, 11, 255]);
 
         // A crop outside the frame is ignored and the whole frame is returned.
         let outside = area(40.0, 40.0, 4.0, 4.0);
-        let frame = encode_bgra(&source, 4, 3, Some(&outside), &mut Vec::new()).unwrap();
+        let frame = encode_bgra_owned(source, 4, 3, Some(&outside)).unwrap();
         assert_eq!((frame.width, frame.height), (4, 3));
         assert_eq!(frame.data.len(), 4 * 3 * 4);
     }
@@ -1225,11 +1209,10 @@ mod tests {
 
         // Full frame (no crop)
         let mut inputs: Vec<Vec<u8>> = (0..ITERS).map(|_| source.clone()).collect();
-        let mut scratch = Vec::new();
         let start = Instant::now();
         for slot in &mut inputs {
             let owned = std::mem::take(slot);
-            let encoded = encode_bgra(&owned, W, H, None, &mut scratch).unwrap();
+            let encoded = encode_bgra_owned(owned, W, H, None).unwrap();
             std::hint::black_box(encoded.data);
         }
         let elapsed = start.elapsed();
@@ -1243,7 +1226,7 @@ mod tests {
         let start = Instant::now();
         for slot in &mut inputs {
             let owned = std::mem::take(slot);
-            let encoded = encode_bgra(&owned, W, H, Some(&crop), &mut scratch).unwrap();
+            let encoded = encode_bgra_owned(owned, W, H, Some(&crop)).unwrap();
             std::hint::black_box(encoded.data);
         }
         let elapsed = start.elapsed();
