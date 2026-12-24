@@ -1212,6 +1212,47 @@ mod tests {
         assert_eq!(frame.data.len(), 4 * 3 * 4);
     }
 
+    #[test]
+    #[ignore = "timing"]
+    fn encode_bgra_timing_report() {
+        const W: usize = 1920;
+        const H: usize = 1080;
+        const ITERS: usize = 40;
+        let source: Vec<u8> = (0..W * H * 4)
+            .map(|i| (i.wrapping_mul(7) % 251) as u8)
+            .collect();
+        let crop = area(320.0, 180.0, 960.0, 540.0);
+
+        // Full frame (no crop)
+        let mut inputs: Vec<Vec<u8>> = (0..ITERS).map(|_| source.clone()).collect();
+        let mut scratch = Vec::new();
+        let start = Instant::now();
+        for slot in &mut inputs {
+            let owned = std::mem::take(slot);
+            let encoded = encode_bgra(&owned, W, H, None, &mut scratch).unwrap();
+            std::hint::black_box(encoded.data);
+        }
+        let elapsed = start.elapsed();
+        println!(
+            "x11 encode_bgra 1080p full   {:>8.3} ms/frame",
+            elapsed.as_secs_f64() * 1e3 / ITERS as f64
+        );
+
+        // Cropped 960x540 at (320, 180)
+        let mut inputs: Vec<Vec<u8>> = (0..ITERS).map(|_| source.clone()).collect();
+        let start = Instant::now();
+        for slot in &mut inputs {
+            let owned = std::mem::take(slot);
+            let encoded = encode_bgra(&owned, W, H, Some(&crop), &mut scratch).unwrap();
+            std::hint::black_box(encoded.data);
+        }
+        let elapsed = start.elapsed();
+        println!(
+            "x11 encode_bgra 1080p->540p  {:>8.3} ms/frame",
+            elapsed.as_secs_f64() * 1e3 / ITERS as f64
+        );
+    }
+
     fn test_frame_channel() -> (FrameSender, crate::capturer::FrameReceiver) {
         #[cfg(not(feature = "hotpath"))]
         {

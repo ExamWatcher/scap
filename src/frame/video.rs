@@ -813,4 +813,96 @@ mod tests {
             digest(&rgb_buf)
         });
     }
+
+    #[test]
+    #[ignore = "timing"]
+    fn internal_timing_report() {
+        const WIDTH: usize = 1920;
+        const HEIGHT: usize = 1080;
+        const ITERS: u32 = 60;
+        let bgra_src: Vec<u8> = (0..WIDTH * HEIGHT * 4)
+            .map(|i| (i.wrapping_mul(7) % 251) as u8)
+            .collect();
+        let rgb_src: Vec<u8> = (0..WIDTH * HEIGHT * 3)
+            .map(|i| (i.wrapping_mul(11) % 251) as u8)
+            .collect();
+        let stride_px = WIDTH + 64;
+        let strided_src: Vec<u8> = (0..stride_px * HEIGHT * 4)
+            .map(|i| (i.wrapping_mul(13) % 251) as u8)
+            .collect();
+
+        let bpp4 = bgra_src.len() * 2;
+        let bpp3_to_4 = rgb_src.len() + bgra_src.len();
+        let bpp4_to_3 = bgra_src.len() + rgb_src.len();
+
+        println!("\n=== Internal *_into kernels (reused buf), {WIDTH}x{HEIGHT} ===");
+        let mut out4 = Vec::with_capacity(bgra_src.len());
+        let mut out3 = Vec::with_capacity(rgb_src.len());
+
+        bench("rgbx_to_bgra_into (reused)", bpp4, ITERS, || {
+            out4.clear();
+            rgbx_to_bgra_into(&bgra_src, &mut out4);
+            digest(&out4)
+        });
+        bench("rgb_to_bgra_into (reused)", bpp3_to_4, ITERS, || {
+            out4.clear();
+            rgb_to_bgra_into(&rgb_src, &mut out4);
+            digest(&out4)
+        });
+        bench("xbgr_to_bgra_into (reused)", bpp4, ITERS, || {
+            out4.clear();
+            xbgr_to_bgra_into(&bgra_src, &mut out4);
+            digest(&out4)
+        });
+        bench("bgrx_to_bgra_into (reused)", bpp4, ITERS, || {
+            out4.clear();
+            bgrx_to_bgra_into(&bgra_src, &mut out4);
+            digest(&out4)
+        });
+        bench("bgra_to_rgb_into (reused)", bpp4_to_3, ITERS, || {
+            out3.clear();
+            bgra_to_rgb_into(&bgra_src, &mut out3);
+            digest(&out3)
+        });
+        bench("drop_alpha_into (reused)", bpp4_to_3, ITERS, || {
+            out3.clear();
+            drop_alpha_into(&bgra_src, &mut out3);
+            digest(&out3)
+        });
+        bench("crop_rows_into padded (reused)", bpp4, ITERS, || {
+            out4.clear();
+            crop_rows_into(&strided_src, stride_px, WIDTH, HEIGHT, &mut out4);
+            digest(&out4)
+        });
+        bench(
+            "bgra_to_rgb strided rows (mac path)",
+            bpp4_to_3,
+            ITERS,
+            || {
+                out3.clear();
+                let row_len = WIDTH * 4;
+                let stride = stride_px * 4;
+                for r in 0..HEIGHT {
+                    let row = &strided_src[r * stride..r * stride + row_len];
+                    bgra_to_rgb_into(row, &mut out3);
+                }
+                digest(&out3)
+            },
+        );
+        bench(
+            "drop_alpha strided rows (mac path)",
+            bpp4_to_3,
+            ITERS,
+            || {
+                out3.clear();
+                let row_len = WIDTH * 4;
+                let stride = stride_px * 4;
+                for r in 0..HEIGHT {
+                    let row = &strided_src[r * stride..r * stride + row_len];
+                    drop_alpha_into(row, &mut out3);
+                }
+                digest(&out3)
+            },
+        );
+    }
 }
