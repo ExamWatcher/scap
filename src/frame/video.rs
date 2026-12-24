@@ -121,6 +121,7 @@ use super::video_simd;
 // ---------------------------------------------------------------------------
 
 /// Append tightly-packed RGBx pixels to `dst` as opaque BGRA.
+#[cfg(test)]
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn rgbx_to_bgra_into(src: &[u8], dst: &mut Vec<u8>) {
     let pixels = src.len() / 4;
@@ -155,6 +156,7 @@ pub(crate) fn rgbx_to_bgra_in_place(buf: &mut [u8]) -> usize {
 }
 
 /// Append tightly-packed RGB pixels to `dst` as opaque BGRA.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn rgb_to_bgra_into(src: &[u8], dst: &mut Vec<u8>) {
     let pixels = src.len() / 3;
@@ -174,6 +176,7 @@ pub(crate) fn rgb_to_bgra_into(src: &[u8], dst: &mut Vec<u8>) {
 }
 
 /// Append tightly-packed XBGR pixels to `dst` as opaque BGRA.
+#[cfg(test)]
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn xbgr_to_bgra_into(src: &[u8], dst: &mut Vec<u8>) {
     let pixels = src.len() / 4;
@@ -208,6 +211,7 @@ pub(crate) fn xbgr_to_bgra_in_place(buf: &mut [u8]) -> usize {
 }
 
 /// Append tightly-packed BGRx pixels to `dst` as opaque BGRA.
+#[cfg(test)]
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn bgrx_to_bgra_into(src: &[u8], dst: &mut Vec<u8>) {
     let pixels = src.len() / 4;
@@ -527,6 +531,7 @@ pub(crate) fn crop_stride_rows_into(
 /// original buffer (the behaviour of the old `get_cropped_data`). `width` is
 /// clamped to `cur_width`: cropping cannot invent columns that are not in the
 /// source row.
+#[cfg(test)]
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn crop_rows_into(
     src: &[u8],

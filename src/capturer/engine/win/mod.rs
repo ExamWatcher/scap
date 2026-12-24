@@ -112,16 +112,20 @@ impl GraphicsCaptureApiHandler for Capturer {
                     }
                 };
 
-                let mut nopadding_buf = Vec::new();
+                let out_w = end_x - start_x;
+                let out_h = end_y - start_y;
                 let data = if cropped_buffer.has_padding() {
+                    let mut nopadding_buf =
+                        Vec::with_capacity((out_w as usize) * (out_h as usize) * 4);
                     let _ = cropped_buffer.as_nopadding_buffer(&mut nopadding_buf);
                     nopadding_buf
                 } else {
+                    let mut nopadding_buf = Vec::new();
                     cropped_buffer
                         .as_nopadding_buffer(&mut nopadding_buf)
                         .to_vec()
                 };
-                ((end_x - start_x) as i32, (end_y - start_y) as i32, data)
+                (out_w as i32, out_h as i32, data)
             }
             None => {
                 if live_width == 0 || live_height == 0 {
@@ -135,11 +139,13 @@ impl GraphicsCaptureApiHandler for Capturer {
                     }
                 };
 
-                let mut nopadding_buf = Vec::new();
                 let data = if frame_buffer.has_padding() {
+                    let mut nopadding_buf =
+                        Vec::with_capacity((live_width as usize) * (live_height as usize) * 4);
                     let _ = frame_buffer.as_nopadding_buffer(&mut nopadding_buf);
                     nopadding_buf
                 } else {
+                    let mut nopadding_buf = Vec::new();
                     frame_buffer
                         .as_nopadding_buffer(&mut nopadding_buf)
                         .to_vec()
@@ -402,6 +408,20 @@ fn get_absolute_value(value: f64, _scale_factor: f64) -> f64 {
 }
 
 pub fn get_crop_area(options: &Options) -> Area {
+    if let Some(val) = options.crop_area.as_ref() {
+        // WINDOWS: limit values [input-width, input-height] = [146, 50]
+        return Area {
+            origin: Point {
+                x: get_absolute_value(val.origin.x, 1.0),
+                y: get_absolute_value(val.origin.y, 1.0),
+            },
+            size: Size {
+                width: get_absolute_value(val.size.width, 1.0),
+                height: get_absolute_value(val.size.height, 1.0),
+            },
+        };
+    }
+
     let target = options
         .target
         .clone()
@@ -409,30 +429,13 @@ pub fn get_crop_area(options: &Options) -> Area {
 
     let (width, height) = targets::get_target_dimensions(&target);
 
-    let scale_factor = targets::get_scale_factor(&target);
-    options
-        .crop_area
-        .as_ref()
-        .map(|val| {
-            // WINDOWS: limit values [input-width, input-height] = [146, 50]
-            Area {
-                origin: Point {
-                    x: get_absolute_value(val.origin.x, scale_factor),
-                    y: get_absolute_value(val.origin.y, scale_factor),
-                },
-                size: Size {
-                    width: get_absolute_value(val.size.width, scale_factor),
-                    height: get_absolute_value(val.size.height, scale_factor),
-                },
-            }
-        })
-        .unwrap_or_else(|| Area {
-            origin: Point { x: 0.0, y: 0.0 },
-            size: Size {
-                width: width as f64,
-                height: height as f64,
-            },
-        })
+    Area {
+        origin: Point { x: 0.0, y: 0.0 },
+        size: Size {
+            width: width as f64,
+            height: height as f64,
+        },
+    }
 }
 
 struct AudioStreamHandle {

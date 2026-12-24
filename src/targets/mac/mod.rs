@@ -156,6 +156,37 @@ pub fn get_main_display() -> Display {
     }
 }
 
+fn window_scale_factor(sc_window: &sc::Window, content: &sc::ShareableContent) -> f64 {
+    let window_frame = sc_window.frame();
+    let window_center_x = window_frame.origin.x + window_frame.size.width / 2.0;
+    let window_center_y = window_frame.origin.y + window_frame.size.height / 2.0;
+
+    // Find which display contains the center of the window
+    for display in content.displays().iter() {
+        let display_id = display.display_id();
+        let bounds = display_id.bounds();
+
+        if window_center_x >= bounds.origin.x
+            && window_center_x < bounds.origin.x + bounds.size.width
+            && window_center_y >= bounds.origin.y
+            && window_center_y < bounds.origin.y + bounds.size.height
+        {
+            // Found the display containing the window's center
+            if let Some(mode) = display_id.display_mode() {
+                // Guard the point width: a 0 there would divide to
+                // inf/NaN and poison every later output size.
+                if mode.width() == 0 {
+                    return 1.0;
+                }
+                return (mode.pixel_width() as f64) / (mode.width() as f64);
+            }
+        }
+    }
+
+    // Fallback: if we can't determine the display or get scale factor, use 1.0
+    1.0
+}
+
 /// Physical-pixels-per-point scale for `target`.
 ///
 /// Falls back to 1.0 (no upscaling — the safe direction for the encoder) whenever
@@ -175,31 +206,7 @@ pub fn get_scale_factor(target: &Target) -> f64 {
                 .iter()
                 .find(|w| w.id() == window.raw_handle)
             {
-                let window_frame = sc_window.frame();
-                let window_center_x = window_frame.origin.x + window_frame.size.width / 2.0;
-                let window_center_y = window_frame.origin.y + window_frame.size.height / 2.0;
-
-                // Find which display contains the center of the window
-                for display in content.displays().iter() {
-                    let display_id = display.display_id();
-                    let bounds = display_id.bounds();
-
-                    if window_center_x >= bounds.origin.x
-                        && window_center_x < bounds.origin.x + bounds.size.width
-                        && window_center_y >= bounds.origin.y
-                        && window_center_y < bounds.origin.y + bounds.size.height
-                    {
-                        // Found the display containing the window's center
-                        if let Some(mode) = display_id.display_mode() {
-                            // Guard the point width: a 0 there would divide to
-                            // inf/NaN and poison every later output size.
-                            if mode.width() == 0 {
-                                return 1.0;
-                            }
-                            return (mode.pixel_width() as f64) / (mode.width() as f64);
-                        }
-                    }
-                }
+                return window_scale_factor(sc_window, &content);
             }
 
             // Fallback: if we can't determine the display or get scale factor, use 1.0
@@ -235,7 +242,7 @@ pub fn get_target_dimensions(target: &Target) -> (u64, u64) {
             };
             if let Some(sc_window) = content.windows().iter().find(|w| w.id() == cg_win_id) {
                 let frame = sc_window.frame(); // points
-                let scale = get_scale_factor(target); // uses SC as well; safe to reuse
+                let scale = window_scale_factor(sc_window, &content);
                 let w_px = (frame.size.width * scale).round() as u64;
                 let h_px = (frame.size.height * scale).round() as u64;
                 return (w_px, h_px);

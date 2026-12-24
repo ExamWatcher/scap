@@ -119,16 +119,11 @@ pub fn get_scale_factor(target: &Target) -> f64 {
             if display.raw_handle == 0 {
                 return 1.0;
             }
-
-            let monitor = Monitor::from_raw_hmonitor(display.raw_handle as *mut _);
-            let (w, h) = get_target_dimensions(target);
-            let phys_w = monitor.width().unwrap_or(0);
-            let phys_h = monitor.height().unwrap_or(0);
-            if w > 0 && h > 0 && phys_w > 0 && phys_h > 0 {
-                ((phys_w as f64 / w as f64) + (phys_h as f64 / h as f64)) / 2.0
-            } else {
-                1.0
-            }
+            // `windows-capture` reports the same monitor dimensions in both
+            // `get_target_dimensions` and `Monitor::width`/`height`, so there is
+            // no separate logical size to divide by here (avoiding duplicate
+            // `Monitor::from_raw_hmonitor` and Win32 queries).
+            1.0
         }
     }
 }

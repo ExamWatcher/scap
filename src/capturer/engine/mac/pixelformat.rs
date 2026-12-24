@@ -3,7 +3,8 @@ use std::time::SystemTime;
 use cidre::{cm, cv};
 
 use crate::frame::{
-    BGRAFrame, BGRFrame, RGBFrame, YUVFrame, bgra_to_rgb_into, crop_rows_into, drop_alpha_into,
+    BGRAFrame, BGRFrame, RGBFrame, YUVFrame, bgra_to_rgb_into, bgra_to_rgb_strided_into,
+    crop_stride_rows_into, drop_alpha_into, drop_alpha_strided_into,
 };
 
 /// One plane of a *locked* `cv::ImageBuf`.
@@ -71,19 +72,6 @@ impl<'a> Plane<'a> {
     /// requires (a short plane would leave the output buffer half written).
     fn covers_frame(&self) -> bool {
         self.height > 0 && self.rows >= self.height
-    }
-
-    /// Row `index` truncated to its first `row_len` bytes, i.e. with row padding
-    /// stripped; `None` when the row falls outside the OS-reported plane.
-    fn row(&self, index: usize, row_len: usize) -> Option<&'a [u8]> {
-        // Copy the plane slice out first so the returned row borrows the plane
-        // (still locked) rather than `self`.
-        let bytes: &'a [u8] = self.bytes;
-        if row_len > self.stride {
-            return None;
-        }
-        let begin = index.checked_mul(self.stride)?;
-        bytes.get(begin..begin.checked_add(row_len)?)
     }
 }
 
@@ -178,17 +166,19 @@ pub unsafe fn create_bgr_frame(
         let needed = plane.width.checked_mul(plane.height)?.checked_mul(3)?;
 
         // One allocation for the result: crop the row padding and drop alpha
-        // straight into it (was: full plane copy, cropped copy, alpha pass — three
-        // ~33 MB buffers for one 4K frame).
+        // straight into it in a single pass.
         let mut data = Vec::with_capacity(needed);
         if plane.stride == row_len {
             // Tightly packed: convert the whole plane in one call.
             drop_alpha_into(plane.bytes.get(..plane_len)?, &mut data);
         } else {
-            for i in 0..plane.height {
-                // `row` is bounds-checked against the OS-reported plane length.
-                drop_alpha_into(plane.row(i, row_len)?, &mut data);
-            }
+            drop_alpha_strided_into(
+                plane.bytes,
+                plane.stride,
+                plane.width,
+                plane.height,
+                &mut data,
+            );
         }
 
         // A short conversion means a malformed buffer; publishing it would
@@ -225,22 +215,13 @@ pub unsafe fn create_bgra_frame(
             // publish, so one memcpy of the frame beats `height` row copies.
             data.extend_from_slice(plane.bytes.get(..needed)?);
         } else {
-            // Padded rows: strip the padding into the same allocation.
-            // `crop_rows_into` requires exactly `height` rows, so hand it the first
-            // `height` rows even if the OS reports a taller plane.
-            let src_len = plane.stride.checked_mul(plane.height)?;
-            crop_rows_into(
-                plane.bytes.get(..src_len)?,
-                plane.stride / 4,
-                plane.width,
-                plane.height,
-                &mut data,
-            );
+            // Padded rows: strip arbitrary byte padding into the same allocation
+            // (avoids truncating `plane.stride / 4` when stride is not 4-byte aligned).
+            crop_stride_rows_into(plane.bytes, plane.stride, row_len, plane.height, &mut data);
         }
 
-        // `crop_rows_into` leaves `data` untouched when the plane is not the layout
-        // it describes, and never invents columns: anything but a full frame is a
-        // malformed buffer, and publishing it would desynchronise every consumer.
+        // `crop_stride_rows_into` leaves `data` untouched when the plane is not
+        // the layout it describes: anything but a full frame is malformed.
         if data.len() != needed {
             return None;
         }
@@ -271,9 +252,13 @@ pub unsafe fn create_rgb_frame(
         if plane.stride == row_len {
             bgra_to_rgb_into(plane.bytes.get(..plane_len)?, &mut data);
         } else {
-            for i in 0..plane.height {
-                bgra_to_rgb_into(plane.row(i, row_len)?, &mut data);
-            }
+            bgra_to_rgb_strided_into(
+                plane.bytes,
+                plane.stride,
+                plane.width,
+                plane.height,
+                &mut data,
+            );
         }
 
         if data.len() != needed {
