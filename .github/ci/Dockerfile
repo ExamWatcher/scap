@@ -10,7 +10,7 @@ RUN dpkg --add-architecture arm64 \
     && apt-get install -y --no-install-recommends \
         ca-certificates curl git xz-utils build-essential cmake pkg-config \
         clang libclang-dev lld llvm gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
-        python3 python3-venv \
+        python3 python3-venv qemu-user \
         libpipewire-0.3-dev:amd64 libpipewire-0.3-dev:arm64 \
         libdbus-1-dev:amd64 libdbus-1-dev:arm64 \
     && rm -rf /var/lib/apt/lists/*
